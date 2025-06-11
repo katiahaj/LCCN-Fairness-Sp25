@@ -127,8 +127,8 @@ int main(int argc, char* argv[])
 
     // --- Simulation Parameters ---
     std::string tcpCongAlg1 = "NewReno";
-    std::string tcpCongAlg2 = "Cubic";
-    double stopTimeSecs = 10.0;
+    std::string tcpCongAlg2 = "NewReno";
+    double stopTimeSecs = 300.0;
 
     // --- Command Line Parsing ---
     CommandLine cmd;
@@ -254,7 +254,7 @@ int main(int argc, char* argv[])
     outputFile << "# Simulation time: " << stopTimeSecs << " seconds" << std::endl;
     outputFile << "TimeInSeconds,Flow1ThroughputBytesPerSecond,Flow2ThroughputBytesPerSecond,Flow1PacketLoss,Flow1PacketLossPercent,Flow2PacketLoss,Flow2PacketLossPercent,JainsFairnessIndex,Sender1CWND,Sender2CWND" << std::endl;
     // Schedule periodic measurements 
-    double measurementInterval = 0.1;
+    double measurementInterval = 1;
     
     Simulator::Schedule(Seconds(measurementInterval), &ConnectCwndTraces); // small delay to ensure sockets exist, otherwise it doesn't work
     Simulator::Schedule(Seconds(measurementInterval), &RecordPeriodicStats, measurementInterval);
