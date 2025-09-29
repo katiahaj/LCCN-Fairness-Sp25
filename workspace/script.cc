@@ -54,77 +54,128 @@
  };
  
 // ============================================================================
-// CWND Tracking - Hybrid approach: trace updates + synchronized sampling
+// Unified Metrics Tracking - CWND + Flow stats over time
 // ============================================================================
-struct CwndSnapshot {
+struct MetricsSnapshot {
     double time;
-    std::map<std::string, uint32_t> cwndByAlgorithm;  // algorithm -> cwnd value
+    std::map<std::string, uint32_t> cwndByAlgorithm;
+    std::map<std::string, double> throughputByAlgorithm;     // Mbps
+    std::map<std::string, double> avgDelayByAlgorithm;       // ms
+    std::map<std::string, double> packetLossRateByAlgorithm; // percentage
+    std::map<std::string, uint64_t> txBytesByAlgorithm;
+    std::map<std::string, uint64_t> rxBytesByAlgorithm;
+    std::map<std::string, uint32_t> txPacketsByAlgorithm;
+    std::map<std::string, uint32_t> rxPacketsByAlgorithm;
+    std::map<std::string, uint32_t> lostPacketsByAlgorithm;
 };
 
-std::vector<CwndSnapshot> g_cwndSnapshots;
-std::map<std::string, uint32_t> g_latestCwndByAlgorithm;  // Track latest CWND per algorithm
-double g_cwndSampleInterval = 0.01; // 10ms sampling interval
+std::vector<MetricsSnapshot> g_metricsSnapshots;
+std::map<std::string, uint32_t> g_latestCwndByAlgorithm;
+double g_sampleInterval = 0.01; // 10ms sampling interval
+
+// Global references for periodic sampling
+Ptr<FlowMonitor> g_flowMonitor;
+Ptr<Ipv4FlowClassifier> g_classifier;
+std::map<std::string, FlowId> g_flowIdByAlgorithm;
+
+// Previous flow stats for delta calculations
+struct PreviousFlowStats {
+    uint64_t rxBytes = 0;
+    uint32_t rxPackets = 0;
+    uint32_t txPackets = 0;
+    uint32_t lostPackets = 0;
+    Time lastRxTime = Seconds(0);
+    int64_t delaySum = 0;  // in nanoseconds
+};
+std::map<FlowId, PreviousFlowStats> g_previousStats;
 
 // Trace callback to track latest CWND value
 static void CwndChangeCallback(std::string algorithm, uint32_t oldCwnd, uint32_t newCwnd) {
     g_latestCwndByAlgorithm[algorithm] = newCwnd;
 }
 
-// Periodically sample CWND from tracked values (synchronized)
-static void SampleCwnd() {
-    CwndSnapshot snapshot;
+// Periodically sample all metrics (synchronized)
+static void SampleMetrics() {
+    MetricsSnapshot snapshot;
     snapshot.time = Simulator::Now().GetSeconds();
     
-    // Copy current CWND values from all tracked algorithms
+    // Copy current CWND values
     snapshot.cwndByAlgorithm = g_latestCwndByAlgorithm;
     
-    // Only store snapshot if we have data from at least one algorithm
-    if (!snapshot.cwndByAlgorithm.empty()) {
-        g_cwndSnapshots.push_back(snapshot);
+    // Sample flow monitor stats
+    if (g_flowMonitor) {
+        g_flowMonitor->CheckForLostPackets();
+        std::map<FlowId, FlowMonitor::FlowStats> stats = g_flowMonitor->GetFlowStats();
+        
+        for (const auto& entry : g_flowIdByAlgorithm) {
+            const std::string& algorithm = entry.first;
+            FlowId flowId = entry.second;
+            
+            auto statsIt = stats.find(flowId);
+            if (statsIt == stats.end()) {
+                continue;
+            }
+            
+            const FlowMonitor::FlowStats& currentStats = statsIt->second;
+            PreviousFlowStats& prevStats = g_previousStats[flowId];
+            
+            // Calculate deltas
+            uint64_t deltaRxBytes = currentStats.rxBytes - prevStats.rxBytes;
+            uint32_t deltaRxPackets = currentStats.rxPackets - prevStats.rxPackets;
+            
+            // Instantaneous throughput (Mbps)
+            double throughput = (deltaRxBytes * 8.0) / (g_sampleInterval * 1e6);
+            snapshot.throughputByAlgorithm[algorithm] = throughput;
+            
+            // Average delay for packets in this window (ms)
+            if (deltaRxPackets > 0) {
+                int64_t deltaDelaySum = currentStats.delaySum.GetNanoSeconds() - prevStats.delaySum;
+                double avgDelay = (deltaDelaySum / 1e6) / deltaRxPackets;  // Convert to ms
+                snapshot.avgDelayByAlgorithm[algorithm] = avgDelay;
+            } else {
+                snapshot.avgDelayByAlgorithm[algorithm] = 0.0;
+            }
+            
+            // Packet loss rate in this window
+            uint32_t deltaTxPackets = currentStats.txPackets - prevStats.txPackets;
+            uint32_t deltaLostPackets = currentStats.lostPackets - prevStats.lostPackets;
+            if (deltaTxPackets > 0) {
+                double lossRate = (deltaLostPackets * 100.0) / deltaTxPackets;
+                snapshot.packetLossRateByAlgorithm[algorithm] = lossRate;
+            } else {
+                snapshot.packetLossRateByAlgorithm[algorithm] = 0.0;
+            }
+            
+            // Store cumulative counters
+            snapshot.txBytesByAlgorithm[algorithm] = currentStats.txBytes;
+            snapshot.rxBytesByAlgorithm[algorithm] = currentStats.rxBytes;
+            snapshot.txPacketsByAlgorithm[algorithm] = currentStats.txPackets;
+            snapshot.rxPacketsByAlgorithm[algorithm] = currentStats.rxPackets;
+            snapshot.lostPacketsByAlgorithm[algorithm] = currentStats.lostPackets;
+            
+            // Update previous stats
+            prevStats.rxBytes = currentStats.rxBytes;
+            prevStats.rxPackets = currentStats.rxPackets;
+            prevStats.txPackets = currentStats.txPackets;
+            prevStats.lostPackets = currentStats.lostPackets;
+            prevStats.delaySum = currentStats.delaySum.GetNanoSeconds();
+        }
     }
+    
+    // Store snapshot
+    g_metricsSnapshots.push_back(snapshot);
     
     // Schedule next sample
     if (Simulator::Now() < Simulator::GetMaximumSimulationTime()) {
-        Simulator::Schedule(Seconds(g_cwndSampleInterval), &SampleCwnd);
+        Simulator::Schedule(Seconds(g_sampleInterval), &SampleMetrics);
     }
 }
  
  // ============================================================================
  // CSV Output Functions
  // ============================================================================
- static void WriteFlowMetricsToCSV(const std::string& filename, 
-                                   const std::vector<FlowMetrics>& metrics) {
-     std::ofstream outFile(filename);
-     
-     if (!outFile.is_open()) {
-         NS_LOG_ERROR("Failed to open file: " << filename);
-         return;
-     }
-     
-     // Header
-     outFile << "ClientID,Algorithm,TxBytes,RxBytes,TxPackets,RxPackets,"
-             << "LostPackets,Throughput_Mbps,AvgDelay_ms,PacketLossRate_Percent\n";
-     
-     // Data rows
-     for (const auto& m : metrics) {
-         outFile << m.clientId << ","
-                 << m.ccAlgorithm << ","
-                 << m.txBytes << ","
-                 << m.rxBytes << ","
-                 << m.txPackets << ","
-                 << m.rxPackets << ","
-                 << m.lostPackets << ","
-                 << m.throughput << ","
-                 << m.avgDelay << ","
-                 << m.packetLossRate << "\n";
-     }
-     
-     outFile.close();
-     NS_LOG_INFO("Flow metrics written to: " << filename);
- }
- 
-static void WriteCwndToCSV(const std::string& filename, 
-                           const std::vector<CwndSnapshot>& snapshots) {
+static void WriteUnifiedMetricsToCSV(const std::string& filename, 
+                                     const std::vector<MetricsSnapshot>& snapshots) {
     std::ofstream outFile(filename);
     
     if (!outFile.is_open()) {
@@ -133,7 +184,7 @@ static void WriteCwndToCSV(const std::string& filename,
     }
     
     if (snapshots.empty()) {
-        NS_LOG_WARN("No CWND snapshots to write");
+        NS_LOG_WARN("No metrics snapshots to write");
         outFile.close();
         return;
     }
@@ -150,10 +201,18 @@ static void WriteCwndToCSV(const std::string& filename,
     std::vector<std::string> sortedAlgos(allAlgorithms.begin(), allAlgorithms.end());
     std::sort(sortedAlgos.begin(), sortedAlgos.end());
     
-    // Write header: Time_s, Algorithm1_CWND, Algorithm2_CWND, ...
+    // Write header: Time_s, then for each algorithm: all metrics
     outFile << "Time_s";
     for (const auto& algo : sortedAlgos) {
-        outFile << "," << algo << "_CWND_bytes";
+        outFile << "," << algo << "_CWND_bytes"
+                << "," << algo << "_Throughput_Mbps"
+                << "," << algo << "_AvgDelay_ms"
+                << "," << algo << "_PacketLossRate_Percent"
+                << "," << algo << "_TxBytes"
+                << "," << algo << "_RxBytes"
+                << "," << algo << "_TxPackets"
+                << "," << algo << "_RxPackets"
+                << "," << algo << "_LostPackets";
     }
     outFile << "\n";
     
@@ -162,20 +221,52 @@ static void WriteCwndToCSV(const std::string& filename,
         outFile << snapshot.time;
         
         for (const auto& algo : sortedAlgos) {
+            // Write CWND
             outFile << ",";
-            auto it = snapshot.cwndByAlgorithm.find(algo);
-            if (it != snapshot.cwndByAlgorithm.end()) {
-                outFile << it->second;
-            } else {
-                // Algorithm not active at this time (e.g., hasn't started yet)
-                outFile << "0";
-            }
+            auto cwndIt = snapshot.cwndByAlgorithm.find(algo);
+            outFile << (cwndIt != snapshot.cwndByAlgorithm.end() ? cwndIt->second : 0);
+            
+            // Write instantaneous throughput
+            outFile << ",";
+            auto tputIt = snapshot.throughputByAlgorithm.find(algo);
+            outFile << (tputIt != snapshot.throughputByAlgorithm.end() ? tputIt->second : 0.0);
+            
+            // Write average delay
+            outFile << ",";
+            auto delayIt = snapshot.avgDelayByAlgorithm.find(algo);
+            outFile << (delayIt != snapshot.avgDelayByAlgorithm.end() ? delayIt->second : 0.0);
+            
+            // Write packet loss rate
+            outFile << ",";
+            auto lossIt = snapshot.packetLossRateByAlgorithm.find(algo);
+            outFile << (lossIt != snapshot.packetLossRateByAlgorithm.end() ? lossIt->second : 0.0);
+            
+            // Write cumulative counters
+            outFile << ",";
+            auto txBytesIt = snapshot.txBytesByAlgorithm.find(algo);
+            outFile << (txBytesIt != snapshot.txBytesByAlgorithm.end() ? txBytesIt->second : 0);
+            
+            outFile << ",";
+            auto rxBytesIt = snapshot.rxBytesByAlgorithm.find(algo);
+            outFile << (rxBytesIt != snapshot.rxBytesByAlgorithm.end() ? rxBytesIt->second : 0);
+            
+            outFile << ",";
+            auto txPacketsIt = snapshot.txPacketsByAlgorithm.find(algo);
+            outFile << (txPacketsIt != snapshot.txPacketsByAlgorithm.end() ? txPacketsIt->second : 0);
+            
+            outFile << ",";
+            auto rxPacketsIt = snapshot.rxPacketsByAlgorithm.find(algo);
+            outFile << (rxPacketsIt != snapshot.rxPacketsByAlgorithm.end() ? rxPacketsIt->second : 0);
+            
+            outFile << ",";
+            auto lostPacketsIt = snapshot.lostPacketsByAlgorithm.find(algo);
+            outFile << (lostPacketsIt != snapshot.lostPacketsByAlgorithm.end() ? lostPacketsIt->second : 0);
         }
         outFile << "\n";
     }
     
     outFile.close();
-    NS_LOG_INFO("CWND data written to: " << filename);
+    NS_LOG_INFO("Unified time-series metrics written to: " << filename);
 }
  
  // ============================================================================
@@ -217,7 +308,7 @@ static void WriteCwndToCSV(const std::string& filename,
     cmd.AddValue("bottleneckDelay", "Bottleneck delay", bottleneckDelay);
     cmd.AddValue("queueSize", "Bottleneck queue size in packets", bottleneckQueueSize);
     cmd.AddValue("outputPrefix", "Prefix for output files", outputPrefix);
-    cmd.AddValue("cwndInterval", "CWND sampling interval in seconds", g_cwndSampleInterval);
+    cmd.AddValue("sampleInterval", "Metrics sampling interval in seconds", g_sampleInterval);
     cmd.Parse(argc, argv);
      
      // ========================================================================
@@ -360,7 +451,32 @@ static void WriteCwndToCSV(const std::string& filename,
     }
     
     // ========================================================================
-    // Start Periodic CWND Sampling
+    // Install Flow Monitor
+    // ========================================================================
+    FlowMonitorHelper flowmonHelper;
+    g_flowMonitor = flowmonHelper.InstallAll();
+    g_classifier = DynamicCast<Ipv4FlowClassifier>(flowmonHelper.GetClassifier());
+    
+    // Map flows to algorithms based on source IP
+    Simulator::Schedule(Seconds(0.1), [&clientConfigs, &clientInterfaces]() {
+        g_flowMonitor->CheckForLostPackets();
+        std::map<FlowId, FlowMonitor::FlowStats> stats = g_flowMonitor->GetFlowStats();
+        
+        for (const auto& flow : stats) {
+            Ipv4FlowClassifier::FiveTuple t = g_classifier->FindFlow(flow.first);
+            
+            for (uint32_t i = 0; i < clientConfigs.size(); ++i) {
+                Ipv4Address clientAddr = clientInterfaces[i].GetAddress(0);
+                if (t.sourceAddress == clientAddr) {
+                    g_flowIdByAlgorithm[clientConfigs[i].ccAlgorithm] = flow.first;
+                    break;
+                }
+            }
+        }
+    });
+    
+    // ========================================================================
+    // Start Periodic Metrics Sampling
     // ========================================================================
     // Schedule first sample slightly after earliest client starts
     double firstSampleTime = clientConfigs[0].startTime;
@@ -369,13 +485,7 @@ static void WriteCwndToCSV(const std::string& filename,
             firstSampleTime = config.startTime;
         }
     }
-    Simulator::Schedule(Seconds(firstSampleTime + 0.01), &SampleCwnd);
-     
-     // ========================================================================
-     // Install Flow Monitor
-     // ========================================================================
-     FlowMonitorHelper flowmonHelper;
-     Ptr<FlowMonitor> flowMonitor = flowmonHelper.InstallAll();
+    Simulator::Schedule(Seconds(firstSampleTime + 0.1), &SampleMetrics);
      
      // ========================================================================
      // Run Simulation
@@ -384,64 +494,10 @@ static void WriteCwndToCSV(const std::string& filename,
      Simulator::Stop(Seconds(simulationTime));
      Simulator::Run();
      
-     // ========================================================================
-     // Collect and Process Metrics
-     // ========================================================================
-     std::vector<FlowMetrics> allMetrics;
-     
-     flowMonitor->CheckForLostPackets();
-     Ptr<Ipv4FlowClassifier> classifier = DynamicCast<Ipv4FlowClassifier>(
-         flowmonHelper.GetClassifier());
-     
-     std::map<FlowId, FlowMonitor::FlowStats> stats = flowMonitor->GetFlowStats();
-     
-     for (const auto& flow : stats) {
-         Ipv4FlowClassifier::FiveTuple t = classifier->FindFlow(flow.first);
-         
-         // Match flow to client based on source address
-         for (uint32_t i = 0; i < numClients; ++i) {
-             Ipv4Address clientAddr = clientInterfaces[i].GetAddress(0);
-             
-             if (t.sourceAddress != clientAddr) {
-                 continue;
-             }
-             
-             FlowMetrics metrics;
-             metrics.clientId = clientConfigs[i].clientId;
-             metrics.ccAlgorithm = clientConfigs[i].ccAlgorithm;
-             metrics.txBytes = flow.second.txBytes;
-             metrics.rxBytes = flow.second.rxBytes;
-             metrics.txPackets = flow.second.txPackets;
-             metrics.rxPackets = flow.second.rxPackets;
-             metrics.lostPackets = flow.second.lostPackets;
-             
-             double duration = flow.second.timeLastRxPacket.GetSeconds() - 
-                             flow.second.timeFirstTxPacket.GetSeconds();
-             
-             if (duration > 0) {
-                 metrics.throughput = (flow.second.rxBytes * 8.0) / (duration * 1e6);
-             }
-             
-             if (flow.second.rxPackets > 0) {
-                 metrics.avgDelay = flow.second.delaySum.GetMilliSeconds() / 
-                                  flow.second.rxPackets;
-             }
-             
-             if (flow.second.txPackets > 0) {
-                 metrics.packetLossRate = (flow.second.lostPackets * 100.0) / 
-                                         flow.second.txPackets;
-             }
-             
-             allMetrics.push_back(metrics);
-             break;
-         }
-     }
-     
     // ========================================================================
     // Write Results to CSV
     // ========================================================================
-    WriteFlowMetricsToCSV(outputPrefix + "_flow_metrics.csv", allMetrics);
-    WriteCwndToCSV(outputPrefix + "_cwnd.csv", g_cwndSnapshots);
+    WriteUnifiedMetricsToCSV(outputPrefix + "_results.csv", g_metricsSnapshots);
      
      // ========================================================================
      // Cleanup
