@@ -1,0 +1,3 @@
+ClientID,Algorithm,TxBytes,RxBytes,TxPackets,RxPackets,LostPackets,Throughput_Mbps,AvgDelay_ms,PacketLossRate_Percent
+0,TcpNewReno,62869252,62791020,43732,43668,26,8.37244,88,0.059453
+1,TcpBbr,11887608,11878608,7927,7921,0,1.58384,82,0

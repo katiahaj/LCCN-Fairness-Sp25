@@ -1,271 +1,453 @@
-#include "ns3/core-module.h"
-#include "ns3/network-module.h"
-#include "ns3/internet-module.h"
-#include "ns3/point-to-point-module.h"
-#include "ns3/applications-module.h"
-#include "ns3/point-to-point-layout-module.h"
-#include "ns3/flow-monitor-module.h"
-#include "ns3/bulk-send-application.h"
+/* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
+/*
+ * TCP Congestion Control Algorithm Comparison Script
+ * Supports dumbbell topology with configurable clients, algorithms, rates, and start times
+ */
 
-#include <iostream>
-#include <fstream>
-#include <map>
-#include <string>
-#include <climits>
+ #include "ns3/core-module.h"
+ #include "ns3/network-module.h"
+ #include "ns3/internet-module.h"
+ #include "ns3/point-to-point-module.h"
+ #include "ns3/applications-module.h"
+ #include "ns3/traffic-control-module.h"
+ #include "ns3/flow-monitor-module.h"
+ 
+ #include <fstream>
+ #include <map>
+ #include <vector>
+ #include <string>
+ #include <set>
+ #include <algorithm>
+ 
+ using namespace ns3;
+ 
+ NS_LOG_COMPONENT_DEFINE("TcpCongestionComparison");
+ 
+ // ============================================================================
+ // Configuration Structure - Represents a single client's setup
+ // ============================================================================
+ struct ClientConfig {
+     std::string ccAlgorithm;  // "TcpNewReno", "TcpCubic", "TcpBbr"
+     std::string dataRate;     // e.g., "10Mbps", "5Mbps"
+     double startTime;         // in seconds
+     uint32_t clientId;
+ };
+ 
+ // ============================================================================
+ // Metrics Collection - Per-flow statistics
+ // ============================================================================
+ struct FlowMetrics {
+     uint32_t clientId;
+     std::string ccAlgorithm;
+     uint64_t txBytes;
+     uint64_t rxBytes;
+     uint32_t txPackets;
+     uint32_t rxPackets;
+     uint32_t lostPackets;
+     double throughput;        // Mbps
+     double avgDelay;          // ms
+     double packetLossRate;    // percentage
+     
+     FlowMetrics() : clientId(0), txBytes(0), rxBytes(0), txPackets(0), 
+                     rxPackets(0), lostPackets(0), throughput(0.0), 
+                     avgDelay(0.0), packetLossRate(0.0) {}
+ };
+ 
+// ============================================================================
+// CWND Tracking - Hybrid approach: trace updates + synchronized sampling
+// ============================================================================
+struct CwndSnapshot {
+    double time;
+    std::map<std::string, uint32_t> cwndByAlgorithm;  // algorithm -> cwnd value
+};
 
-using namespace ns3;
+std::vector<CwndSnapshot> g_cwndSnapshots;
+std::map<std::string, uint32_t> g_latestCwndByAlgorithm;  // Track latest CWND per algorithm
+double g_cwndSampleInterval = 0.01; // 10ms sampling interval
 
-NS_LOG_COMPONENT_DEFINE("TcpDumbbell");
-
-double CalculateJainsFairnessIndex(double throughput1, double throughput2)
-{
-    double sum = throughput1 + throughput2;
-    double sumOfSquares = throughput1 * throughput1 + throughput2 * throughput2;
-    
-    if (sumOfSquares == 0.0) return 1.0; // Both zero = perfectly fair
-    
-    return (sum * sum) / (2.0 * sumOfSquares);
+// Trace callback to track latest CWND value
+static void CwndChangeCallback(std::string algorithm, uint32_t oldCwnd, uint32_t newCwnd) {
+    g_latestCwndByAlgorithm[algorithm] = newCwnd;
 }
 
-Ptr<FlowMonitor> g_monitor;
-std::ofstream* g_outputFile;
-Ipv4Address g_sender1IpAddress;
-Ipv4Address g_sender2IpAddress;
-FlowMonitorHelper* g_flowMonitorHelper;
-uint32_t g_sender1Cwnd = 0;
-uint32_t g_sender2Cwnd = 0;
-ApplicationContainer g_clientApp1;
-ApplicationContainer g_clientApp2;
-std::string g_tcpAlg1, g_tcpAlg2;
-Ptr<Node> g_sender1Node;
-Ptr<Node> g_sender2Node;
-
-void RecordPeriodicStats(double interval)
-{
-    static std::map<FlowId, uint64_t> lastReceivedBytes;
+// Periodically sample CWND from tracked values (synchronized)
+static void SampleCwnd() {
+    CwndSnapshot snapshot;
+    snapshot.time = Simulator::Now().GetSeconds();
     
-    g_monitor->CheckForLostPackets();
-    auto stats = g_monitor->GetFlowStats();
-    auto classifier = DynamicCast<Ipv4FlowClassifier>(g_flowMonitorHelper->GetClassifier());
-
-    double timeInSeconds = Simulator::Now().GetSeconds();
-    double flow1ThroughputBytesPerSecond = 0.0;
-    double flow2ThroughputBytesPerSecond = 0.0;
-    uint32_t flow1PacketLoss = 0;
-    uint32_t flow2PacketLoss = 0;
-    double flow1PacketLossPercent = 0.0;
-    double flow2PacketLossPercent = 0.0;
-
-    for (auto const& [flowId, flowStats] : stats)
-    {
-        auto fiveTuple = classifier->FindFlow(flowId);
-        if (fiveTuple.sourceAddress == g_sender1IpAddress || fiveTuple.sourceAddress == g_sender2IpAddress)
-        {
-            uint64_t previousBytes = (lastReceivedBytes.count(flowId) > 0) ? lastReceivedBytes[flowId] : 0;
-            double throughputBytesPerSecond = (flowStats.rxBytes - previousBytes) / interval;
-            
-            // Calculate packet loss
-            uint32_t packetLoss = flowStats.txPackets - flowStats.rxPackets;
-            double packetLossPercent = (flowStats.txPackets > 0) ? 
-                (static_cast<double>(packetLoss) / flowStats.txPackets) * 100.0 : 0.0;
-            
-            if (fiveTuple.sourceAddress == g_sender1IpAddress)
-            {
-                flow1ThroughputBytesPerSecond = throughputBytesPerSecond;
-                flow1PacketLoss = packetLoss;
-                flow1PacketLossPercent = packetLossPercent;
-            }
-            else
-            {
-                flow2ThroughputBytesPerSecond = throughputBytesPerSecond;
-                flow2PacketLoss = packetLoss;
-                flow2PacketLossPercent = packetLossPercent;
-            }
-                
-            lastReceivedBytes[flowId] = flowStats.rxBytes;
+    // Copy current CWND values from all tracked algorithms
+    snapshot.cwndByAlgorithm = g_latestCwndByAlgorithm;
+    
+    // Only store snapshot if we have data from at least one algorithm
+    if (!snapshot.cwndByAlgorithm.empty()) {
+        g_cwndSnapshots.push_back(snapshot);
+    }
+    
+    // Schedule next sample
+    if (Simulator::Now() < Simulator::GetMaximumSimulationTime()) {
+        Simulator::Schedule(Seconds(g_cwndSampleInterval), &SampleCwnd);
+    }
+}
+ 
+ // ============================================================================
+ // CSV Output Functions
+ // ============================================================================
+ static void WriteFlowMetricsToCSV(const std::string& filename, 
+                                   const std::vector<FlowMetrics>& metrics) {
+     std::ofstream outFile(filename);
+     
+     if (!outFile.is_open()) {
+         NS_LOG_ERROR("Failed to open file: " << filename);
+         return;
+     }
+     
+     // Header
+     outFile << "ClientID,Algorithm,TxBytes,RxBytes,TxPackets,RxPackets,"
+             << "LostPackets,Throughput_Mbps,AvgDelay_ms,PacketLossRate_Percent\n";
+     
+     // Data rows
+     for (const auto& m : metrics) {
+         outFile << m.clientId << ","
+                 << m.ccAlgorithm << ","
+                 << m.txBytes << ","
+                 << m.rxBytes << ","
+                 << m.txPackets << ","
+                 << m.rxPackets << ","
+                 << m.lostPackets << ","
+                 << m.throughput << ","
+                 << m.avgDelay << ","
+                 << m.packetLossRate << "\n";
+     }
+     
+     outFile.close();
+     NS_LOG_INFO("Flow metrics written to: " << filename);
+ }
+ 
+static void WriteCwndToCSV(const std::string& filename, 
+                           const std::vector<CwndSnapshot>& snapshots) {
+    std::ofstream outFile(filename);
+    
+    if (!outFile.is_open()) {
+        NS_LOG_ERROR("Failed to open file: " << filename);
+        return;
+    }
+    
+    if (snapshots.empty()) {
+        NS_LOG_WARN("No CWND snapshots to write");
+        outFile.close();
+        return;
+    }
+    
+    // Collect all unique algorithms across all snapshots
+    std::set<std::string> allAlgorithms;
+    for (const auto& snapshot : snapshots) {
+        for (const auto& entry : snapshot.cwndByAlgorithm) {
+            allAlgorithms.insert(entry.first);
         }
     }
-
-    double jainsFairnessIndex = CalculateJainsFairnessIndex(flow1ThroughputBytesPerSecond, flow2ThroughputBytesPerSecond);
-    *g_outputFile << timeInSeconds << "," << flow1ThroughputBytesPerSecond << "," << flow2ThroughputBytesPerSecond << "," 
-                  << flow1PacketLoss << "," << flow1PacketLossPercent << "," 
-                  << flow2PacketLoss << "," << flow2PacketLossPercent << "," 
-                  << jainsFairnessIndex << "," << g_sender1Cwnd << "," << g_sender2Cwnd << std::endl;
-
-    Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval);
+    
+    // Create sorted list of algorithms for consistent column ordering
+    std::vector<std::string> sortedAlgos(allAlgorithms.begin(), allAlgorithms.end());
+    std::sort(sortedAlgos.begin(), sortedAlgos.end());
+    
+    // Write header: Time_s, Algorithm1_CWND, Algorithm2_CWND, ...
+    outFile << "Time_s";
+    for (const auto& algo : sortedAlgos) {
+        outFile << "," << algo << "_CWND_bytes";
+    }
+    outFile << "\n";
+    
+    // Write data rows - one row per snapshot (synchronized timestamp)
+    for (const auto& snapshot : snapshots) {
+        outFile << snapshot.time;
+        
+        for (const auto& algo : sortedAlgos) {
+            outFile << ",";
+            auto it = snapshot.cwndByAlgorithm.find(algo);
+            if (it != snapshot.cwndByAlgorithm.end()) {
+                outFile << it->second;
+            } else {
+                // Algorithm not active at this time (e.g., hasn't started yet)
+                outFile << "0";
+            }
+        }
+        outFile << "\n";
+    }
+    
+    outFile.close();
+    NS_LOG_INFO("CWND data written to: " << filename);
 }
-
-void
-Sender1CwndChange(uint32_t oldCwnd, uint32_t newCwnd)
-{
-    g_sender1Cwnd = newCwnd;
-}
-
-void
-Sender2CwndChange(uint32_t oldCwnd, uint32_t newCwnd)
-{
-    g_sender2Cwnd = newCwnd;
-}
-
-void
-ConnectCwndTraces()
-{
-    uint32_t nodeId1 = g_sender1Node->GetId();
-    uint32_t nodeId2 = g_sender2Node->GetId();
-
-    std::string path1 = "/NodeList/" + std::to_string(nodeId1) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
-    std::string path2 = "/NodeList/" + std::to_string(nodeId2) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
-
-    Config::ConnectWithoutContext(path1, MakeCallback(&Sender1CwndChange));
-    Config::ConnectWithoutContext(path2, MakeCallback(&Sender2CwndChange));
-}
-
-int main(int argc, char* argv[])
-{
-    Config::SetDefault ("ns3::TcpSocket::InitialSlowStartThreshold",
-                    UintegerValue (65535));    // 64 KiB initial ssthresh, seems to fix Bbr infinite cwnd bug
-
-    // --- Simulation Parameters ---
-    std::string tcpCongAlg1 = "NewReno";
-    std::string tcpCongAlg2 = "NewReno";
-    double stopTimeSecs = 300.0;
-
-    // --- Command Line Parsing ---
+ 
+ // ============================================================================
+ // Topology Setup
+ // ============================================================================
+ static void ConfigureTcpAlgorithm(uint32_t nodeId, const std::string& algorithm) {
+     std::string tcpType = "ns3::" + algorithm;
+     Config::Set("/NodeList/" + std::to_string(nodeId) + "/$ns3::TcpL4Protocol/SocketType",
+                 TypeIdValue(TypeId::LookupByName(tcpType)));
+ }
+ 
+ // ============================================================================
+ // Main Simulation Function
+ // ============================================================================
+ int main(int argc, char *argv[]) {
+     // ========================================================================
+     // Default Configuration
+     // ========================================================================
+     double simulationTime = 60.0;  // seconds
+     std::string bottleneckBandwidth = "10Mbps";
+     std::string bottleneckDelay = "10ms";
+     std::string accessLinkBandwidth = "100Mbps";
+     std::string accessLinkDelay = "1ms";
+     uint32_t bottleneckQueueSize = 100;  // packets
+     std::string outputPrefix = "scratch/workspace/tcp_comparison";
+     
+     // Default client configurations (2-client dumbbell)
+     std::vector<ClientConfig> clientConfigs = {
+         {"TcpNewReno", "10Mbps", 0.0, 0},
+         {"TcpBbr", "10Mbps", 0.0, 1}
+     };
+     
+     // ========================================================================
+     // Command Line Parsing
+     // ========================================================================
     CommandLine cmd;
-    cmd.AddValue("tcpCongAlg1", "TCP algorithm for sender 1", tcpCongAlg1);
-    cmd.AddValue("tcpCongAlg2", "TCP algorithm for sender 2", tcpCongAlg2);
-    cmd.AddValue("stopTime", "Stop time for applications", stopTimeSecs);
+    cmd.AddValue("simTime", "Simulation time in seconds", simulationTime);
+    cmd.AddValue("bottleneckBw", "Bottleneck bandwidth", bottleneckBandwidth);
+    cmd.AddValue("bottleneckDelay", "Bottleneck delay", bottleneckDelay);
+    cmd.AddValue("queueSize", "Bottleneck queue size in packets", bottleneckQueueSize);
+    cmd.AddValue("outputPrefix", "Prefix for output files", outputPrefix);
+    cmd.AddValue("cwndInterval", "CWND sampling interval in seconds", g_cwndSampleInterval);
     cmd.Parse(argc, argv);
-
-    g_tcpAlg1 = tcpCongAlg1;
-    g_tcpAlg2 = tcpCongAlg2;
-
-    // Simple algorithm mapping
-    std::string tcpTypeId1 = "ns3::Tcp" + tcpCongAlg1;
-    std::string tcpTypeId2 = "ns3::Tcp" + tcpCongAlg2;
-
-    // --- Network Topology Setup ---
-    // Create initial symmetric topology
-    PointToPointHelper p2pLeaf;
-    p2pLeaf.SetDeviceAttribute("DataRate", StringValue("10Mbps"));
-    p2pLeaf.SetChannelAttribute("Delay", StringValue("10ms"));
-
-    PointToPointHelper p2pRouter;
-    p2pRouter.SetDeviceAttribute("DataRate", StringValue("5Mbps"));      // Shared bottleneck
-    p2pRouter.SetChannelAttribute("Delay", StringValue("50ms"));
-    p2pRouter.SetQueue("ns3::DropTailQueue", "MaxSize", StringValue("50p"));
-
-    PointToPointDumbbellHelper dumbbell(2, p2pLeaf, 2, p2pLeaf, p2pRouter);
-
-    // --- Extract Node References ---
-    Ptr<Node> sender1 = dumbbell.GetLeft(0);
-    Ptr<Node> sender2 = dumbbell.GetLeft(1);
-    Ptr<Node> receiver1 = dumbbell.GetRight(0);
-    Ptr<Node> receiver2 = dumbbell.GetRight(1);
-
-    g_sender1Node = sender1;
-    g_sender2Node = sender2;
-
-    // --- Modify Individual Sender Link Characteristics for Asymmetry ---
-    // Get the network devices for each sender
-    Ptr<NetDevice> sender1Device = sender1->GetDevice(0);
-    Ptr<NetDevice> sender2Device = sender2->GetDevice(0);
+     
+     // ========================================================================
+     // Setup: Enable logging and configure TCP defaults
+     // ========================================================================
+     Time::SetResolution(Time::NS);
+     
+     Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1448));
+     Config::SetDefault("ns3::TcpSocket::DelAckCount", UintegerValue(1));
+     Config::SetDefault("ns3::DropTailQueue<Packet>::MaxSize", 
+                        QueueSizeValue(QueueSize(QueueSizeUnit::PACKETS, bottleneckQueueSize)));
+     
+     // ========================================================================
+     // Create Nodes
+     // ========================================================================
+     uint32_t numClients = clientConfigs.size();
+     
+     NodeContainer clients;
+     clients.Create(numClients);
+     
+     NodeContainer routers;
+     routers.Create(2);  // bottleneck routers
+     
+     NodeContainer servers;
+     servers.Create(numClients);
+     
+     // ========================================================================
+     // Install Internet Stack with per-client TCP algorithm
+     // ========================================================================
+     InternetStackHelper stack;
+     
+     // Install on routers and servers with default TCP
+     stack.Install(routers);
+     stack.Install(servers);
+     
+     // Install on clients with specific TCP algorithms
+     for (uint32_t i = 0; i < numClients; ++i) {
+         InternetStackHelper clientStack;
+         clientStack.Install(clients.Get(i));
+         ConfigureTcpAlgorithm(clients.Get(i)->GetId(), clientConfigs[i].ccAlgorithm);
+     }
+     
+     // ========================================================================
+     // Create Links - Dumbbell Topology
+     // ========================================================================
+     PointToPointHelper accessLink;
+     accessLink.SetDeviceAttribute("DataRate", StringValue(accessLinkBandwidth));
+     accessLink.SetChannelAttribute("Delay", StringValue(accessLinkDelay));
+     
+     PointToPointHelper bottleneckLink;
+     bottleneckLink.SetDeviceAttribute("DataRate", StringValue(bottleneckBandwidth));
+     bottleneckLink.SetChannelAttribute("Delay", StringValue(bottleneckDelay));
+     
+     // Client to left router connections
+     std::vector<NetDeviceContainer> clientDevices;
+     for (uint32_t i = 0; i < numClients; ++i) {
+         NetDeviceContainer link = accessLink.Install(clients.Get(i), routers.Get(0));
+         clientDevices.push_back(link);
+     }
+     
+     // Bottleneck link
+     NetDeviceContainer bottleneckDevices = bottleneckLink.Install(routers.Get(0), routers.Get(1));
+     
+     // Right router to server connections
+     std::vector<NetDeviceContainer> serverDevices;
+     for (uint32_t i = 0; i < numClients; ++i) {
+         NetDeviceContainer link = accessLink.Install(routers.Get(1), servers.Get(i));
+         serverDevices.push_back(link);
+     }
+     
+     // ========================================================================
+     // Assign IP Addresses
+     // ========================================================================
+     Ipv4AddressHelper address;
+     std::vector<Ipv4InterfaceContainer> clientInterfaces;
+     std::vector<Ipv4InterfaceContainer> serverInterfaces;
+     
+     // Client links
+     for (uint32_t i = 0; i < numClients; ++i) {
+         std::ostringstream subnet;
+         subnet << "10.1." << (i + 1) << ".0";
+         address.SetBase(subnet.str().c_str(), "255.255.255.0");
+         clientInterfaces.push_back(address.Assign(clientDevices[i]));
+     }
+     
+     // Bottleneck link
+     address.SetBase("10.2.1.0", "255.255.255.0");
+     Ipv4InterfaceContainer bottleneckInterfaces = address.Assign(bottleneckDevices);
+     
+     // Server links
+     for (uint32_t i = 0; i < numClients; ++i) {
+         std::ostringstream subnet;
+         subnet << "10.3." << (i + 1) << ".0";
+         address.SetBase(subnet.str().c_str(), "255.255.255.0");
+         serverInterfaces.push_back(address.Assign(serverDevices[i]));
+     }
+     
+     // Enable routing
+     Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+     
+     // ========================================================================
+     // Install Applications
+     // ========================================================================
+     uint16_t port = 50000;
+     
+     // Install sink applications on servers
+     for (uint32_t i = 0; i < numClients; ++i) {
+         Address sinkLocalAddress(InetSocketAddress(Ipv4Address::GetAny(), port + i));
+         PacketSinkHelper sinkHelper("ns3::TcpSocketFactory", sinkLocalAddress);
+         ApplicationContainer sinkApp = sinkHelper.Install(servers.Get(i));
+         sinkApp.Start(Seconds(0.0));
+         sinkApp.Stop(Seconds(simulationTime));
+     }
+     
+     // Install bulk send applications on clients
+     for (uint32_t i = 0; i < numClients; ++i) {
+         Address serverAddress(InetSocketAddress(serverInterfaces[i].GetAddress(1), port + i));
+         BulkSendHelper sourceHelper("ns3::TcpSocketFactory", serverAddress);
+         sourceHelper.SetAttribute("MaxBytes", UintegerValue(0)); // unlimited
+         
+         ApplicationContainer sourceApp = sourceHelper.Install(clients.Get(i));
+         sourceApp.Start(Seconds(clientConfigs[i].startTime));
+         sourceApp.Stop(Seconds(simulationTime));
+         
+        // Connect to CWND trace for continuous tracking
+        Simulator::Schedule(Seconds(clientConfigs[i].startTime + 0.001), [i, &clientConfigs, &clients]() {
+            Ptr<Node> node = clients.Get(i);
+            Ptr<Application> app = node->GetApplication(0);
+            Ptr<BulkSendApplication> bulkSend = DynamicCast<BulkSendApplication>(app);
+            
+            if (bulkSend) {
+                Ptr<Socket> socket = bulkSend->GetSocket();
+                if (socket) {
+                    std::string algorithm = clientConfigs[i].ccAlgorithm;
+                    socket->TraceConnectWithoutContext("CongestionWindow", 
+                        MakeBoundCallback(&CwndChangeCallback, algorithm));
+                }
+            }
+        });
+    }
     
-    // Cast to PointToPointNetDevice to modify attributes
-    Ptr<PointToPointNetDevice> p2pSender1 = DynamicCast<PointToPointNetDevice>(sender1Device);
-    Ptr<PointToPointNetDevice> p2pSender2 = DynamicCast<PointToPointNetDevice>(sender2Device);
-    
-    // Create ONLY RTT asymmetry - remove bandwidth asymmetry to isolate algorithm differences
-    // Both senders get same high bandwidth, but different RTTs
-    p2pSender1->SetAttribute("DataRate", DataRateValue(DataRate("100Mbps")));  // High bandwidth
-    p2pSender1->GetChannel()->SetAttribute("Delay", TimeValue(Time("5ms")));   // Low RTT
-    
-    p2pSender2->SetAttribute("DataRate", DataRateValue(DataRate("100Mbps")));  // Same high bandwidth
-    p2pSender2->GetChannel()->SetAttribute("Delay", TimeValue(Time("100ms"))); // High RTT (20x difference)
-
-    // --- Install Internet Stack ---
-    InternetStackHelper stack;
-    dumbbell.InstallStack(stack);
-
-    // --- Configure TCP Algorithms AFTER Installing Stack ---
-    TypeId tid1 = TypeId::LookupByName(tcpTypeId1);
-    TypeId tid2 = TypeId::LookupByName(tcpTypeId2);
-    
-    // Configure TCP algorithms directly on nodes
-    Ptr<TcpL4Protocol> tcp1 = sender1->GetObject<TcpL4Protocol>();
-    Ptr<TcpL4Protocol> tcp2 = sender2->GetObject<TcpL4Protocol>();
-    
-    tcp1->SetAttribute("SocketType", TypeIdValue(tid1));
-    tcp2->SetAttribute("SocketType", TypeIdValue(tid2));
-
-    // --- IP Address Assignment ---
-    Ipv4AddressGenerator::Reset();
-    dumbbell.AssignIpv4Addresses(Ipv4AddressHelper("10.1.0.0", "255.255.255.0"),
-                                 Ipv4AddressHelper("10.2.0.0", "255.255.255.0"),
-                                 Ipv4AddressHelper("10.3.0.0", "255.255.255.0"));
-
-    // --- Extract IP Address References ---
-    Ipv4Address sender1IpAddress = dumbbell.GetLeftIpv4Address(0);
-    Ipv4Address sender2IpAddress = dumbbell.GetLeftIpv4Address(1);
-    Ipv4Address receiver1IpAddress = dumbbell.GetRightIpv4Address(0);
-    Ipv4Address receiver2IpAddress = dumbbell.GetRightIpv4Address(1);
-
-    // --- Application Setup ---
-    uint16_t sinkPort = 8080;
-
-    // Setup sink applications (one per receiver)
-    PacketSinkHelper sinkHelper("ns3::TcpSocketFactory", InetSocketAddress(Ipv4Address::GetAny(), sinkPort));
-    ApplicationContainer sink1 = sinkHelper.Install(receiver1);
-    ApplicationContainer sink2 = sinkHelper.Install(receiver2);
-    sink1.Start(Seconds(0.0));
-    sink1.Stop(Seconds(stopTimeSecs));
-    sink2.Start(Seconds(0.0));
-    sink2.Stop(Seconds(stopTimeSecs));
-
-    // Setup sender applications (continuous transmission), we can apply delay to ".Start" to have offsets
-    BulkSendHelper sender1Helper("ns3::TcpSocketFactory", InetSocketAddress(receiver1IpAddress, sinkPort));
-    sender1Helper.SetAttribute("MaxBytes", UintegerValue(0)); // unlimited
-    g_clientApp1 = sender1Helper.Install(sender1);
-    g_clientApp1.Start(Seconds(0.0));
-    g_clientApp1.Stop(Seconds(stopTimeSecs));
-
-    BulkSendHelper sender2Helper("ns3::TcpSocketFactory", InetSocketAddress(receiver2IpAddress, sinkPort));
-    sender2Helper.SetAttribute("MaxBytes", UintegerValue(0)); // unlimited
-    g_clientApp2 = sender2Helper.Install(sender2);
-    g_clientApp2.Start(Seconds(0.0));
-    g_clientApp2.Stop(Seconds(stopTimeSecs));
-
-    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
-
-    // --- Setup Flow Monitor and Periodic Measurements ---
-    FlowMonitorHelper flowMonitor;
-    g_monitor = flowMonitor.InstallAll();
-    g_flowMonitorHelper = &flowMonitor;
-    g_sender1IpAddress = sender1IpAddress;
-    g_sender2IpAddress = sender2IpAddress;
-
-    // Setup output file
-    std::string filename = "scratch/workspace/results-" + tcpCongAlg1 + "-vs-" + tcpCongAlg2 + ".csv";
-    std::ofstream outputFile(filename);
-    outputFile << std::fixed; // Use fixed-point notation, no scientific notation
-    g_outputFile = &outputFile;
-    
-    outputFile << "# TCP Comparison: " << tcpCongAlg1 << " vs " << tcpCongAlg2 << std::endl;
-    outputFile << "# Simulation time: " << stopTimeSecs << " seconds" << std::endl;
-    outputFile << "TimeInSeconds,Flow1ThroughputBytesPerSecond,Flow2ThroughputBytesPerSecond,Flow1PacketLoss,Flow1PacketLossPercent,Flow2PacketLoss,Flow2PacketLossPercent,JainsFairnessIndex,Sender1CWND,Sender2CWND" << std::endl;
-    // Schedule periodic measurements 
-    double measurementInterval = 1;
-    
-    Simulator::Schedule(Seconds(measurementInterval), &ConnectCwndTraces); // small delay to ensure sockets exist, otherwise it doesn't work
-    Simulator::Schedule(Seconds(measurementInterval), &RecordPeriodicStats, measurementInterval);
-
-    // --- Run Simulation ---
-    Simulator::Stop(Seconds(stopTimeSecs));
-    Simulator::Run();
-
-    outputFile.close();
-    std::cout << "Results saved to " << filename << std::endl;
-
-    Simulator::Destroy();
-    return 0;
-}
+    // ========================================================================
+    // Start Periodic CWND Sampling
+    // ========================================================================
+    // Schedule first sample slightly after earliest client starts
+    double firstSampleTime = clientConfigs[0].startTime;
+    for (const auto& config : clientConfigs) {
+        if (config.startTime < firstSampleTime) {
+            firstSampleTime = config.startTime;
+        }
+    }
+    Simulator::Schedule(Seconds(firstSampleTime + 0.01), &SampleCwnd);
+     
+     // ========================================================================
+     // Install Flow Monitor
+     // ========================================================================
+     FlowMonitorHelper flowmonHelper;
+     Ptr<FlowMonitor> flowMonitor = flowmonHelper.InstallAll();
+     
+     // ========================================================================
+     // Run Simulation
+     // ========================================================================
+     NS_LOG_INFO("Starting simulation for " << simulationTime << " seconds...");
+     Simulator::Stop(Seconds(simulationTime));
+     Simulator::Run();
+     
+     // ========================================================================
+     // Collect and Process Metrics
+     // ========================================================================
+     std::vector<FlowMetrics> allMetrics;
+     
+     flowMonitor->CheckForLostPackets();
+     Ptr<Ipv4FlowClassifier> classifier = DynamicCast<Ipv4FlowClassifier>(
+         flowmonHelper.GetClassifier());
+     
+     std::map<FlowId, FlowMonitor::FlowStats> stats = flowMonitor->GetFlowStats();
+     
+     for (const auto& flow : stats) {
+         Ipv4FlowClassifier::FiveTuple t = classifier->FindFlow(flow.first);
+         
+         // Match flow to client based on source address
+         for (uint32_t i = 0; i < numClients; ++i) {
+             Ipv4Address clientAddr = clientInterfaces[i].GetAddress(0);
+             
+             if (t.sourceAddress != clientAddr) {
+                 continue;
+             }
+             
+             FlowMetrics metrics;
+             metrics.clientId = clientConfigs[i].clientId;
+             metrics.ccAlgorithm = clientConfigs[i].ccAlgorithm;
+             metrics.txBytes = flow.second.txBytes;
+             metrics.rxBytes = flow.second.rxBytes;
+             metrics.txPackets = flow.second.txPackets;
+             metrics.rxPackets = flow.second.rxPackets;
+             metrics.lostPackets = flow.second.lostPackets;
+             
+             double duration = flow.second.timeLastRxPacket.GetSeconds() - 
+                             flow.second.timeFirstTxPacket.GetSeconds();
+             
+             if (duration > 0) {
+                 metrics.throughput = (flow.second.rxBytes * 8.0) / (duration * 1e6);
+             }
+             
+             if (flow.second.rxPackets > 0) {
+                 metrics.avgDelay = flow.second.delaySum.GetMilliSeconds() / 
+                                  flow.second.rxPackets;
+             }
+             
+             if (flow.second.txPackets > 0) {
+                 metrics.packetLossRate = (flow.second.lostPackets * 100.0) / 
+                                         flow.second.txPackets;
+             }
+             
+             allMetrics.push_back(metrics);
+             break;
+         }
+     }
+     
+    // ========================================================================
+    // Write Results to CSV
+    // ========================================================================
+    WriteFlowMetricsToCSV(outputPrefix + "_flow_metrics.csv", allMetrics);
+    WriteCwndToCSV(outputPrefix + "_cwnd.csv", g_cwndSnapshots);
+     
+     // ========================================================================
+     // Cleanup
+     // ========================================================================
+     Simulator::Destroy();
+     NS_LOG_INFO("Simulation completed successfully");
+     
+     return 0;
+ }
