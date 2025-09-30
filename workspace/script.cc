@@ -235,13 +235,104 @@ static void WriteUnifiedMetricsToCSV(const std::string& filename,
      std::string bottleneckDelay = "10ms";
      std::string accessLinkBandwidth = "100Mbps";
      std::string accessLinkDelay = "1ms";
-     uint32_t bottleneckQueueSize = 100;  // packets
+     uint32_t bottleneckQueueSize = 50;  // packets (roughly 1× BDP for proper congestion signals)
      std::string outputPrefix = "scratch/workspace/tcp_comparison";
      
     // Available TCP algorithms: TcpNewReno, TcpReno, TcpCubic, TcpBbr, TcpDctcp, 
     // TcpHighSpeed, TcpHtcp, TcpVegas, TcpScalable, TcpVeno, TcpBic, TcpYeah, TcpIllinois, TcpWestwood, TcpWestwoodPlus
+    
+    // ========================================================================
+    // Example Configurations - Uncomment one scenario at a time
+    // ========================================================================
+    
+    // Scenario 1: NewReno vs NewReno (Fair Sharing)
+    // Bottleneck: 30Mbps, Queue: 50 packets (1×BDP), Expected: ~15Mbps each
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpNewReno", "30Mbps", 0.0, 0},
+    //     {"TcpNewReno", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 2: NewReno vs NewReno (Asymmetric rates, both bottlenecked)
+    // Bottleneck: 30Mbps, Queue: 50 packets, Flow0 capped at 20Mbps, Flow1 at 15Mbps
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpNewReno", "20Mbps", 0.0, 0},
+    //     {"TcpNewReno", "15Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 3: Reno vs Reno (Fair Sharing)
+    // Bottleneck: 30Mbps, Queue: 50 packets, Expected: ~15Mbps each
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpReno", "30Mbps", 0.0, 0},
+    //     {"TcpReno", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 4: Cubic vs Cubic (Fair Sharing, can handle larger queues)
+    // Bottleneck: 30Mbps, Queue: 50-100 packets work well, Expected: ~15Mbps each
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpCubic", "30Mbps", 0.0, 0},
+    //     {"TcpCubic", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 5: Cubic vs Cubic (Asymmetric rates)
+    // Bottleneck: 50Mbps, Queue: 75 packets, Flow0 capped at 35Mbps, Flow1 at 20Mbps
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpCubic", "35Mbps", 0.0, 0},
+    //     {"TcpCubic", "20Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 6: BBR vs BBR (Known to be unfair! One flow often dominates)
+    // Bottleneck: 30Mbps, Queue: 25-50 packets, Expected: Unequal sharing (BBR flaw)
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpBbr", "30Mbps", 0.0, 0},
+    //     {"TcpBbr", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 7: BBR vs BBR (Staggered start - reduces unfairness)
+    // Bottleneck: 30Mbps, Queue: 50 packets, Start times offset
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpBbr", "30Mbps", 0.0, 0},
+    //     {"TcpBbr", "30Mbps", 2.0, 1}  // Start 2s later
+    // };
+    
+    // Scenario 8: NewReno vs Cubic (Fairly balanced)
+    // Bottleneck: 30Mbps, Queue: 50 packets, Both compete fairly
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpNewReno", "30Mbps", 0.0, 0},
+    //     {"TcpCubic", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 9: NewReno vs BBR (BBR tends to dominate)
+    // Bottleneck: 30Mbps, Queue: 50 packets, BBR gets 20-25Mbps, NewReno gets rest
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpNewReno", "30Mbps", 0.0, 0},
+    //     {"TcpBbr", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 10: Cubic vs BBR (BBR slightly aggressive)
+    // Bottleneck: 30Mbps, Queue: 50 packets, BBR gets slight advantage
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpCubic", "30Mbps", 0.0, 0},
+    //     {"TcpBbr", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 11: Reno vs NewReno (NewReno slightly better)
+    // Bottleneck: 30Mbps, Queue: 50 packets, NewReno recovers faster from loss
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpReno", "30Mbps", 0.0, 0},
+    //     {"TcpNewReno", "30Mbps", 0.0, 1}
+    // };
+    
+    // Scenario 12: High BDP scenario (Long distance, high bandwidth)
+    // Bottleneck: 100Mbps, Delay: 50ms, Queue: 400 packets (1×BDP), Cubic excels here
+    // Note: Change bottleneckBandwidth="100Mbps" and bottleneckDelay="50ms" for this
+    // std::vector<ClientConfig> clientConfigs = {
+    //     {"TcpCubic", "100Mbps", 0.0, 0},
+    //     {"TcpNewReno", "100Mbps", 0.0, 1}
+    // };
+    
+    // Current Active Configuration
     std::vector<ClientConfig> clientConfigs = {
-        {"TcpNewReno", "30Mbps", 0.0, 0},
+        {"TcpCubic", "50Mbps", 0.0, 0},
         {"TcpNewReno", "10Mbps", 0.0, 1}
     };
      
