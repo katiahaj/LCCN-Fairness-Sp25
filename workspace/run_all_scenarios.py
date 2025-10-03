@@ -86,6 +86,16 @@ def main():
     print(f"Creating root results directory: {ROOT}")
     ROOT.mkdir(parents=True, exist_ok=True)
 
+    # Pre-build to avoid "Text file busy" race condition in parallel execution
+    print("Pre-building script binary...")
+    result = subprocess.run(
+        ["./ns3", "build", "scratch/workspace/script.cc"], capture_output=True
+    )
+    if result.returncode != 0:
+        print("Build failed. Check your code.", file=sys.stderr)
+        return
+    print("Build complete.")
+
     # Discover all config files
     config_dir = Path("scratch/workspace/configs")
     config_files = list(config_dir.glob("*.json"))
