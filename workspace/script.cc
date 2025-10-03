@@ -37,6 +37,26 @@ double CalculateJainsFairnessIndex(const std::vector<double>& throughputs)
     return (sum * sum) / (throughputs.size() * sumOfSquares);
 }
 
+double CalculateGFairnessIndex(const std::vector<double>& throughputs)
+{
+    if (throughputs.empty()) return 1.0;
+    
+    double maxVal = *std::max_element(throughputs.begin(), throughputs.end());
+    if (maxVal == 0) return 1.0;
+    
+    const double PI = 3.14159265358979323846;
+    double logSum = 0.0;
+    
+    for (const auto& x : throughputs) {
+        double ratio = x / (2.0 * maxVal);
+        double sineVal = std::sin(PI * ratio);
+        if (sineVal <= 0) return 0.0; // Handle edge case
+        logSum += std::log(sineVal);
+    }
+    
+    return std::exp(logSum / throughputs.size());
+}
+
 // Statistics and Tracing
 void RecordPeriodicStats(double interval)
 {
@@ -62,11 +82,12 @@ void RecordPeriodicStats(double interval)
         }
     }
     double fairness = CalculateJainsFairnessIndex(throughputs);
+    double gFairness = CalculateGFairnessIndex(throughputs);
     *g_outputFile << timeInSeconds;
     for(const auto& val : throughputs) *g_outputFile << "," << val;
     for(const auto& val : losses) *g_outputFile << "," << val;
     for(const auto& val : g_cwnd) *g_outputFile << "," << val;
-    *g_outputFile << "," << fairness << std::endl;
+    *g_outputFile << "," << fairness << "," << gFairness << std::endl;
     Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval);
 }
 
@@ -235,7 +256,7 @@ int main(int argc, char* argv[])
         *g_outputFile << "," << tcpAlgorithms[i] << "_" << i + 1 << "_PktLoss";
     for (uint32_t i = 0; i < g_nFlows; ++i)
         *g_outputFile << "," << tcpAlgorithms[i] << "_" << i + 1 << "_Cwnd";
-    *g_outputFile << ",JainsFairnessIndex" << std::endl;
+    *g_outputFile << ",JainsFairnessIndex,GFairnessIndex" << std::endl;
     
     Simulator::Schedule(Seconds(0.3), &ConnectCwndTraces);
     Simulator::Schedule(Seconds(0.4), &RecordPeriodicStats, 0.1);

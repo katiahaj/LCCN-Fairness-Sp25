@@ -11,6 +11,7 @@ UNIT_LABELS = {
     "PktLoss": "Packet Loss (pkts)",
     "Cwnd": "CWND (segments)",
     "JainsFairnessIndex": "Jain's Fairness Index",
+    "GFairnessIndex": "G's Fairness Index",
 }
 
 
@@ -80,7 +81,26 @@ def plot_single_metrics(
     """Plot single metrics individually."""
     for metric in metrics:
         plt.figure(figsize=(10, 6))
-        plt.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+
+        # Apply smoothing for fairness indices to reduce jitter
+        if "Fairness" in metric or "fairness" in metric or "FairnessIndex" in metric:
+            # Use rolling average with window of ~1 second (10 samples at 0.1s interval)
+            smoothed = df[metric].rolling(window=10, center=True, min_periods=1).mean()
+            plt.plot(
+                df["Time"], smoothed, linewidth=2, color="steelblue", label="Smoothed"
+            )
+            plt.plot(
+                df["Time"],
+                df[metric],
+                linewidth=0.5,
+                alpha=0.3,
+                color="gray",
+                label="Raw",
+            )
+            plt.legend()
+        else:
+            plt.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+
         plt.xlabel("Time (seconds)")
         plt.ylabel(UNIT_LABELS.get(metric, metric))
         plt.title(f"{experiment} - {metric.replace('_', ' ').title()}")
@@ -131,7 +151,14 @@ def create_stacked_overview(
     # Plot non-flow single metrics (e.g., Jain's Index)
     for metric in singles:
         ax = axes[plot_idx]
-        ax.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+
+        # Apply smoothing for fairness indices
+        if "Fairness" in metric or "fairness" in metric or "FairnessIndex" in metric:
+            smoothed = df[metric].rolling(window=10, center=True, min_periods=1).mean()
+            ax.plot(df["Time"], smoothed, linewidth=2, color="steelblue")
+        else:
+            ax.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+
         ax.set_ylabel(UNIT_LABELS.get(metric, metric))
         ax.grid(True, alpha=0.3)
         plot_idx += 1
