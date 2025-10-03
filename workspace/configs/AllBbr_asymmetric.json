@@ -1,7 +1,7 @@
 {
   "flows": [
-    { "algorithm": "Bbr", "delay": "5ms", "dataRate": "1000Mbps" },
-    { "algorithm": "Bbr", "delay": "50ms", "dataRate": "1000Mbps" }
+    { "algorithm": "Bbr", "delay": "5ms", "dataRate": "8Mbps" },
+    { "algorithm": "Bbr", "delay": "50ms", "dataRate": "8Mbps" }
   ],
   "stopTime": 200.0,
   "bottleneckQueueSize": 10,

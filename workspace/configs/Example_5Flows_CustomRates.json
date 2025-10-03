@@ -1,10 +1,10 @@
 {
   "flows": [
-    { "algorithm": "Cubic", "delay": "5ms", "dataRate": "500Mbps" },
-    { "algorithm": "Bbr", "delay": "15ms", "dataRate": "1000Mbps" },
-    { "algorithm": "NewReno", "delay": "25ms", "dataRate": "2000Mbps" },
-    { "algorithm": "Cubic", "delay": "35ms", "dataRate": "1500Mbps" },
-    { "algorithm": "Bbr", "delay": "45ms", "dataRate": "800Mbps" }
+    { "algorithm": "Cubic", "delay": "5ms", "dataRate": "3Mbps" },
+    { "algorithm": "Bbr", "delay": "15ms", "dataRate": "3Mbps" },
+    { "algorithm": "NewReno", "delay": "25ms", "dataRate": "3Mbps" },
+    { "algorithm": "Cubic", "delay": "35ms", "dataRate": "3Mbps" },
+    { "algorithm": "Bbr", "delay": "45ms", "dataRate": "3Mbps" }
   ],
   "stopTime": 200.0,
   "bottleneckQueueSize": 15,
