@@ -1,0 +1,15 @@
+{
+  "flows": [
+    { "algorithm": "Cubic", "delay": "5ms", "dataRate": "500Mbps" },
+    { "algorithm": "Bbr", "delay": "15ms", "dataRate": "1000Mbps" },
+    { "algorithm": "NewReno", "delay": "25ms", "dataRate": "2000Mbps" },
+    { "algorithm": "Cubic", "delay": "35ms", "dataRate": "1500Mbps" },
+    { "algorithm": "Bbr", "delay": "45ms", "dataRate": "800Mbps" }
+  ],
+  "stopTime": 200.0,
+  "bottleneckQueueSize": 15,
+  "ecnEnabled": false,
+  "bottleneckRate": "10Mbps",
+  "bottleneckDelay": "20ms",
+  "outputFile": "scratch/workspace/results.csv"
+}

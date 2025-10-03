@@ -14,19 +14,38 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <sstream>
+#include <nlohmann/json.hpp>
 
 using namespace ns3;
+using json = nlohmann::json;
 
 NS_LOG_COMPONENT_DEFINE("TcpExperimentFramework");
 
-// Global Variables
-uint32_t g_nFlows;
+// Configuration structures
+struct FlowConfig {
+    std::string algorithm;
+    std::string delay;
+    std::string dataRate;
+};
+
+struct SimulationConfig {
+    std::vector<FlowConfig> flows;
+    double stopTime;
+    uint32_t bottleneckQueueSize;
+    bool ecnEnabled;
+    std::string bottleneckRate;
+    std::string bottleneckDelay;
+    std::string outputFile;
+};
+
+// Global state for tracing
 Ptr<FlowMonitor> g_monitor;
-std::ofstream* g_outputFile;
 FlowMonitorHelper* g_flowMonitorHelper;
 NodeContainer g_senderNodes;
 Ipv4InterfaceContainer g_senderInterfaces;
 std::vector<uint32_t> g_cwnd;
+std::ofstream* g_outputFile;
 
 // Helper Functions
 double CalculateJainsFairnessIndex(const std::vector<double>& throughputs)
@@ -50,222 +69,267 @@ double CalculateGFairnessIndex(const std::vector<double>& throughputs)
     for (const auto& x : throughputs) {
         double ratio = x / (2.0 * maxVal);
         double sineVal = std::sin(PI * ratio);
-        if (sineVal <= 0) return 0.0; // Handle edge case
+        if (sineVal <= 0) return 0.0;
         logSum += std::log(sineVal);
     }
     
     return std::exp(logSum / throughputs.size());
 }
 
-// Statistics and Tracing
-void RecordPeriodicStats(double interval)
+std::string SerializeFlowConfig(const FlowConfig& flow)
+{
+    std::ostringstream oss;
+    oss << flow.algorithm << "_d" << flow.delay << "_r" << flow.dataRate;
+    return oss.str();
+}
+
+SimulationConfig ParseConfig(const std::string& jsonString)
+{
+    json j = json::parse(jsonString);
+    
+    SimulationConfig config;
+    config.stopTime = j.value("stopTime", 200.0);
+    config.bottleneckQueueSize = j.value("bottleneckQueueSize", 10);
+    config.ecnEnabled = j.value("ecnEnabled", false);
+    config.bottleneckRate = j.value("bottleneckRate", "10Mbps");
+    config.bottleneckDelay = j.value("bottleneckDelay", "20ms");
+    config.outputFile = j.value("outputFile", "scratch/workspace/results.csv");
+    
+    for (const auto& flow : j["flows"]) {
+        FlowConfig fc;
+        fc.algorithm = flow["algorithm"];
+        fc.delay = flow.value("delay", "5ms");
+        fc.dataRate = flow.value("dataRate", "1000Mbps");
+        config.flows.push_back(fc);
+    }
+    
+    return config;
+}
+
+SimulationConfig LoadConfigFromFile(const std::string& filename)
+{
+    std::ifstream file(filename);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return ParseConfig(buffer.str());
+}
+
+void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLabels)
 {
     static std::map<FlowId, uint64_t> lastReceivedBytes;
+    
     g_monitor->CheckForLostPackets();
     auto stats = g_monitor->GetFlowStats();
     auto classifier = DynamicCast<Ipv4FlowClassifier>(g_flowMonitorHelper->GetClassifier());
+    
     double timeInSeconds = Simulator::Now().GetSeconds();
-    std::vector<double> throughputs(g_nFlows, 0.0);
-    std::vector<uint32_t> losses(g_nFlows, 0);
-    for (auto const& [flowId, flowStats] : stats)
-    {
+    size_t nFlows = g_senderInterfaces.GetN();
+    std::vector<double> throughputs(nFlows, 0.0);
+    std::vector<uint32_t> losses(nFlows, 0);
+    
+    for (const auto& [flowId, flowStats] : stats) {
         auto fiveTuple = classifier->FindFlow(flowId);
-        for (uint32_t i = 0; i < g_nFlows; ++i)
-        {
-            if (g_senderInterfaces.GetAddress(i) == fiveTuple.sourceAddress)
-            {
-                throughputs[i] = (flowStats.rxBytes - (lastReceivedBytes.count(flowId) ? lastReceivedBytes[flowId] : 0)) / interval;
-                losses[i] = flowStats.txPackets - flowStats.rxPackets;
-                lastReceivedBytes[flowId] = flowStats.rxBytes;
-                break;
-            }
+        for (uint32_t i = 0; i < nFlows; ++i) {
+            if (g_senderInterfaces.GetAddress(i) != fiveTuple.sourceAddress) continue;
+            
+            throughputs[i] = (flowStats.rxBytes - lastReceivedBytes[flowId]) / interval;
+            losses[i] = flowStats.txPackets - flowStats.rxPackets;
+            lastReceivedBytes[flowId] = flowStats.rxBytes;
+            break;
         }
     }
-    double fairness = CalculateJainsFairnessIndex(throughputs);
+    
+    double jainsFairness = CalculateJainsFairnessIndex(throughputs);
     double gFairness = CalculateGFairnessIndex(throughputs);
+    
     *g_outputFile << timeInSeconds;
-    for(const auto& val : throughputs) *g_outputFile << "," << val;
-    for(const auto& val : losses) *g_outputFile << "," << val;
-    for(const auto& val : g_cwnd) *g_outputFile << "," << val;
-    *g_outputFile << "," << fairness << "," << gFairness << std::endl;
-    Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval);
+    for (const auto& val : throughputs) *g_outputFile << "," << val;
+    for (const auto& val : losses) *g_outputFile << "," << val;
+    for (const auto& val : g_cwnd) *g_outputFile << "," << val;
+    *g_outputFile << "," << jainsFairness << "," << gFairness << std::endl;
+    
+    Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval, flowLabels);
 }
 
-void CwndChangeCallback0(uint32_t oldCwnd, uint32_t newCwnd) { if (!g_cwnd.empty()) g_cwnd[0] = newCwnd; }
-void CwndChangeCallback1(uint32_t oldCwnd, uint32_t newCwnd) { if (g_cwnd.size() > 1) g_cwnd[1] = newCwnd; }
-void CwndChangeCallback2(uint32_t oldCwnd, uint32_t newCwnd) { if (g_cwnd.size() > 2) g_cwnd[2] = newCwnd; }
-void CwndChangeCallback3(uint32_t oldCwnd, uint32_t newCwnd) { if (g_cwnd.size() > 3) g_cwnd[3] = newCwnd; }
-
-void ConnectCwndTraces()
+void CwndChangeCallback(uint32_t index, uint32_t oldCwnd, uint32_t newCwnd)
 {
-    if (g_nFlows > 0) Config::ConnectWithoutContext("/NodeList/" + std::to_string(g_senderNodes.Get(0)->GetId()) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow", MakeCallback(&CwndChangeCallback0));
-    if (g_nFlows > 1) Config::ConnectWithoutContext("/NodeList/" + std::to_string(g_senderNodes.Get(1)->GetId()) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow", MakeCallback(&CwndChangeCallback1));
-    if (g_nFlows > 2) Config::ConnectWithoutContext("/NodeList/" + std::to_string(g_senderNodes.Get(2)->GetId()) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow", MakeCallback(&CwndChangeCallback2));
-    if (g_nFlows > 3) Config::ConnectWithoutContext("/NodeList/" + std::to_string(g_senderNodes.Get(3)->GetId()) + "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow", MakeCallback(&CwndChangeCallback3));
+    if (index < g_cwnd.size()) g_cwnd[index] = newCwnd;
 }
 
-int main(int argc, char* argv[])
+void ConnectCwndTraces(uint32_t nFlows)
+{
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        std::string path = "/NodeList/" + std::to_string(g_senderNodes.Get(i)->GetId()) + 
+                          "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
+        Config::ConnectWithoutContext(path, MakeBoundCallback(&CwndChangeCallback, i));
+    }
+}
+
+void WriteOutputHeader(const std::vector<std::string>& flowLabels)
+{
+    *g_outputFile << "Time";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Bps";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_PktLoss";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Cwnd";
+    *g_outputFile << ",JainsFairnessIndex,GFairnessIndex" << std::endl;
+}
+
+void ConfigureGlobalDefaults()
 {
     Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1448));
     Config::SetDefault("ns3::TcpSocket::InitialSlowStartThreshold", UintegerValue(65535));
     GlobalValue::Bind("ChecksumEnabled", BooleanValue(false));
+}
 
-    std::string scenario = "AllCubic", outputFile = "scratch/workspace/results.csv";
-    bool asymmetricRtt = false;
-    double stopTimeSecs = 200.0;
-    uint32_t bottleneckQueueSize = 10;
+void ConfigureEcnIfNeeded(bool ecnEnabled)
+{
+    if (!ecnEnabled) return;
+    
+    Config::SetDefault("ns3::TcpL4Protocol::SocketType", StringValue("ns3::TcpDctcp"));
+    Config::SetDefault("ns3::RedQueueDisc::UseEcn", BooleanValue(true));
+}
+
+void SetTcpAlgorithm(Ptr<Node> node, const std::string& algorithm)
+{
+    TypeId tcpTid = TypeId::LookupByName("ns3::Tcp" + algorithm);
+    node->GetObject<TcpL4Protocol>()->SetAttribute("SocketType", TypeIdValue(tcpTid));
+}
+
+int main(int argc, char* argv[])
+{
+    ConfigureGlobalDefaults();
+    
+    std::string configJson = "";
+    std::string configFile = "";
     uint32_t seed = 1;
-
+    
     CommandLine cmd;
-    cmd.AddValue("scenario", "TCP scenario", scenario);
-    cmd.AddValue("asymmetricRtt", "Enable RTT asymmetry", asymmetricRtt);
-    cmd.AddValue("stopTime", "Stop time for applications", stopTimeSecs);
-    cmd.AddValue("queueSize", "Bottleneck queue size", bottleneckQueueSize);
-    cmd.AddValue("outputFile", "File path to save results", outputFile);
+    cmd.AddValue("config", "JSON configuration string", configJson);
+    cmd.AddValue("configFile", "JSON configuration file path", configFile);
     cmd.AddValue("seed", "Random seed for simulation", seed);
     cmd.Parse(argc, argv);
-
-    // Set the random seed
+    
     RngSeedManager::SetSeed(seed);
-
-    if (scenario == "AllMixed") {
-        g_nFlows = 4;
-    } else {
-        g_nFlows = 2;
-    }
-    g_cwnd.resize(g_nFlows, 0);
-
-    std::vector<std::string> tcpAlgorithms(g_nFlows);
-    bool ecnEnabled = false;
     
-    if (scenario == "AllNewReno")   tcpAlgorithms.assign(g_nFlows, "NewReno");
-    else if (scenario == "AllCubic")    tcpAlgorithms.assign(g_nFlows, "Cubic");
-    else if (scenario == "AllBbr")      tcpAlgorithms.assign(g_nFlows, "Bbr");
-    else if (scenario == "AllDctcp")    { tcpAlgorithms.assign(g_nFlows, "Dctcp"); ecnEnabled = true; }
-    else if (scenario == "RenoVsCubic") { tcpAlgorithms = {"NewReno", "Cubic"}; }
-    else if (scenario == "RenoVsBbr")   { tcpAlgorithms = {"NewReno", "Bbr"}; }
-    else if (scenario == "BbrVsCubic")  { tcpAlgorithms = {"Bbr", "Cubic"}; }
-    else if (scenario == "AllMixed")    { tcpAlgorithms = {"NewReno", "Cubic", "Bbr", "Dctcp"}; ecnEnabled = true; }
-    else { NS_LOG_ERROR("Invalid scenario!"); return 1; }
+    // Load configuration (file takes precedence)
+    SimulationConfig config = configFile.empty() ? ParseConfig(configJson) : LoadConfigFromFile(configFile);
     
-    if (ecnEnabled) {
-        Config::SetDefault("ns3::TcpL4Protocol::SocketType", StringValue("ns3::TcpDctcp"));
-        Config::SetDefault("ns3::RedQueueDisc::UseEcn", BooleanValue(true));
-    }
-
+    uint32_t nFlows = config.flows.size();
+    g_cwnd.resize(nFlows, 0);
+    
+    ConfigureEcnIfNeeded(config.ecnEnabled);
+    
+    // Create topology
     NodeContainer receiverNodes, routerNodes;
-    g_senderNodes.Create(g_nFlows);
-    receiverNodes.Create(g_nFlows);
+    g_senderNodes.Create(nFlows);
+    receiverNodes.Create(nFlows);
     routerNodes.Create(2);
+    
     Ptr<Node> leftRouter = routerNodes.Get(0);
     Ptr<Node> rightRouter = routerNodes.Get(1);
-
+    
+    // Setup network devices
     PointToPointHelper p2pLeaf, p2pRouter;
-    p2pLeaf.SetDeviceAttribute("DataRate", StringValue("1000Mbps"));
+    p2pRouter.SetDeviceAttribute("DataRate", StringValue(config.bottleneckRate));
+    p2pRouter.SetChannelAttribute("Delay", StringValue(config.bottleneckDelay));
     
-    p2pRouter.SetDeviceAttribute("DataRate", StringValue("10Mbps"));
-    p2pRouter.SetChannelAttribute("Delay", StringValue("20ms"));
-    
-    NetDeviceContainer senderDevices, receiverDevices, routerDevices;
-    for(uint32_t i = 0; i < g_nFlows; ++i) {
+    NetDeviceContainer senderDevices, receiverDevices;
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        p2pLeaf.SetDeviceAttribute("DataRate", StringValue(config.flows[i].dataRate));
+        p2pLeaf.SetChannelAttribute("Delay", StringValue(config.flows[i].delay));
         senderDevices.Add(p2pLeaf.Install(g_senderNodes.Get(i), leftRouter).Get(0));
     }
-    for(uint32_t i = 0; i < g_nFlows; ++i) {
+    
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        p2pLeaf.SetDeviceAttribute("DataRate", StringValue(config.flows[i].dataRate));
+        p2pLeaf.SetChannelAttribute("Delay", StringValue("5ms"));
         receiverDevices.Add(p2pLeaf.Install(receiverNodes.Get(i), rightRouter).Get(0));
     }
-    routerDevices = p2pRouter.Install(leftRouter, rightRouter);
-
+    
+    NetDeviceContainer routerDevices = p2pRouter.Install(leftRouter, rightRouter);
+    
+    // Install Internet stack
     InternetStackHelper stack;
     stack.Install(g_senderNodes);
     stack.Install(receiverNodes);
     stack.Install(routerNodes);
-
+    
+    // Configure queue discipline
     TrafficControlHelper tch;
-    if (ecnEnabled) {
-        tch.SetRootQueueDisc("ns3::RedQueueDisc", "MaxSize", StringValue(std::to_string(bottleneckQueueSize) + "p"));
+    if (config.ecnEnabled) {
+        tch.SetRootQueueDisc("ns3::RedQueueDisc", "MaxSize", 
+                            StringValue(std::to_string(config.bottleneckQueueSize) + "p"));
     } else {
-        tch.SetRootQueueDisc("ns3::FifoQueueDisc", "MaxSize", StringValue(std::to_string(bottleneckQueueSize) + "p"));
+        tch.SetRootQueueDisc("ns3::FifoQueueDisc", "MaxSize", 
+                            StringValue(std::to_string(config.bottleneckQueueSize) + "p"));
     }
     tch.Install(routerDevices);
-
-    if (!ecnEnabled) {
-        for (uint32_t i = 0; i < g_nFlows; ++i) {
-            TypeId tcpTid = TypeId::LookupByName("ns3::Tcp" + tcpAlgorithms[i]);
-            g_senderNodes.Get(i)->GetObject<TcpL4Protocol>()->SetAttribute("SocketType", TypeIdValue(tcpTid));
+    
+    // Set TCP algorithms per flow
+    if (!config.ecnEnabled) {
+        for (uint32_t i = 0; i < nFlows; ++i) {
+            SetTcpAlgorithm(g_senderNodes.Get(i), config.flows[i].algorithm);
         }
     }
     
-    for (uint32_t i = 0; i < g_nFlows; ++i) {
-        if (asymmetricRtt) {
-            uint32_t delay_ms = 5;
-            if (g_nFlows == 2) {
-                delay_ms = 5 + (i * 45);
-            } else { 
-                delay_ms = 5 + (i * 15);
-            }
-            DynamicCast<PointToPointNetDevice>(senderDevices.Get(i))->GetChannel()->SetAttribute("Delay", TimeValue(Time(std::to_string(delay_ms) + "ms")));
-        } else {
-             DynamicCast<PointToPointNetDevice>(senderDevices.Get(i))->GetChannel()->SetAttribute("Delay", StringValue("5ms"));
-        }
-    }
-
+    // Assign IP addresses
     Ipv4AddressHelper leftIp, rightIp, routerIp;
     leftIp.SetBase("10.1.0.0", "255.255.255.0");
     rightIp.SetBase("10.2.0.0", "255.255.255.0");
     routerIp.SetBase("10.3.1.0", "255.255.255.0");
-
+    
     Ipv4InterfaceContainer receiverInterfaces;
-    for(uint32_t i=0; i < g_nFlows; ++i)
-    {
+    for (uint32_t i = 0; i < nFlows; ++i) {
         NetDeviceContainer link(senderDevices.Get(i), leftRouter->GetDevice(i));
         Ipv4InterfaceContainer ifaces = leftIp.Assign(link);
         g_senderInterfaces.Add(ifaces.Get(0));
-        leftIp.NewNetwork(); 
+        leftIp.NewNetwork();
     }
-    for(uint32_t i=0; i < g_nFlows; ++i)
-    {
+    
+    for (uint32_t i = 0; i < nFlows; ++i) {
         NetDeviceContainer link(receiverDevices.Get(i), rightRouter->GetDevice(i));
         Ipv4InterfaceContainer ifaces = rightIp.Assign(link);
         receiverInterfaces.Add(ifaces.Get(0));
         rightIp.NewNetwork();
     }
-    routerIp.Assign(routerDevices);
     
+    routerIp.Assign(routerDevices);
     Ipv4GlobalRoutingHelper::PopulateRoutingTables();
-
+    
+    // Setup applications
     uint16_t sinkPort = 8080;
     PacketSinkHelper sinkHelper("ns3::TcpSocketFactory", InetSocketAddress(Ipv4Address::GetAny(), sinkPort));
     sinkHelper.Install(receiverNodes).Start(Seconds(0.2));
-
-    for (uint32_t i = 0; i < g_nFlows; ++i) {
-        BulkSendHelper senderHelper("ns3::TcpSocketFactory", InetSocketAddress(receiverInterfaces.GetAddress(i), sinkPort));
-        senderHelper.SetAttribute("MaxBytes", UintegerValue(0)); 
+    
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        BulkSendHelper senderHelper("ns3::TcpSocketFactory", 
+                                   InetSocketAddress(receiverInterfaces.GetAddress(i), sinkPort));
+        senderHelper.SetAttribute("MaxBytes", UintegerValue(0));
         senderHelper.Install(g_senderNodes.Get(i)).Start(Seconds(0.2));
     }
-
+    
+    // Setup monitoring and output
     FlowMonitorHelper flowmonHelper;
     g_monitor = flowmonHelper.InstallAll();
     g_flowMonitorHelper = &flowmonHelper;
-
-    std::ofstream outputFileStream(outputFile);
-    g_outputFile = &outputFileStream;
-    *g_outputFile << "Time";
-    for (uint32_t i = 0; i < g_nFlows; ++i)
-        *g_outputFile << "," << tcpAlgorithms[i] << "_" << i + 1 << "_Bps";
-    for (uint32_t i = 0; i < g_nFlows; ++i)
-        *g_outputFile << "," << tcpAlgorithms[i] << "_" << i + 1 << "_PktLoss";
-    for (uint32_t i = 0; i < g_nFlows; ++i)
-        *g_outputFile << "," << tcpAlgorithms[i] << "_" << i + 1 << "_Cwnd";
-    *g_outputFile << ",JainsFairnessIndex,GFairnessIndex" << std::endl;
     
-    Simulator::Schedule(Seconds(0.3), &ConnectCwndTraces);
-    Simulator::Schedule(Seconds(0.4), &RecordPeriodicStats, 0.1);
-
-    Simulator::Stop(Seconds(stopTimeSecs));
+    std::vector<std::string> flowLabels;
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        flowLabels.push_back(SerializeFlowConfig(config.flows[i]) + "_" + std::to_string(i + 1));
+    }
+    
+    std::ofstream outputFileStream(config.outputFile);
+    g_outputFile = &outputFileStream;
+    WriteOutputHeader(flowLabels);
+    
+    Simulator::Schedule(Seconds(0.3), &ConnectCwndTraces, nFlows);
+    Simulator::Schedule(Seconds(0.4), &RecordPeriodicStats, 0.1, flowLabels);
+    
+    Simulator::Stop(Seconds(config.stopTime));
     Simulator::Run();
     Simulator::Destroy();
-
+    
     outputFileStream.close();
-    std::cout << "Simulation finished. Results saved to " << outputFile << std::endl;
+    std::cout << "Simulation finished. Results saved to " << config.outputFile << std::endl;
     return 0;
 }
