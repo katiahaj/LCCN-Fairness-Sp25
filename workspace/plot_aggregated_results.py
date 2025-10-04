@@ -79,7 +79,10 @@ def plot_metric_group(
     ylabel = UNIT_LABELS.get(metric_suffix, metric_suffix)
     plt.ylabel(ylabel)
     plt.title(f"{experiment} - {ylabel}")
-    plt.legend()
+
+    # Place legend outside plot area on the right
+    plt.legend(bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=9)
+
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
 
@@ -155,6 +158,8 @@ def create_stacked_overview(
         axes = [axes]
 
     plot_idx = 0
+    legend_handles = None
+    legend_labels = None
 
     # Plot flow metric groups
     for metric_suffix, cols in metric_groups.items():
@@ -181,8 +186,11 @@ def create_stacked_overview(
             else:
                 ax.plot(df["Time"], df[col], label=label, linewidth=1, alpha=0.8)
 
+        # Capture legend info from first flow metric group for shared legend
+        if legend_handles is None:
+            legend_handles, legend_labels = ax.get_legend_handles_labels()
+
         ax.set_ylabel(UNIT_LABELS.get(metric_suffix, metric_suffix))
-        ax.legend(loc="upper right")
         ax.grid(True, alpha=0.3)
         plot_idx += 1
 
@@ -204,10 +212,24 @@ def create_stacked_overview(
     # Set x-label only on bottom plot
     axes[-1].set_xlabel("Time (seconds)")
 
+    # Create single shared legend at the top if we have flow metrics
+    if legend_handles:
+        fig.legend(
+            legend_handles,
+            legend_labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.97),
+            ncol=len(legend_labels),
+            fontsize=9,
+        )
+        top_margin = 0.93
+    else:
+        top_margin = 0.95
+
     # Overall title
-    fig.suptitle(f"{experiment} - Complete Overview", fontsize=16, y=0.98)
+    fig.suptitle(f"{experiment} - Complete Overview", fontsize=16, y=0.995)
     plt.tight_layout()
-    plt.subplots_adjust(top=0.95)
+    plt.subplots_adjust(top=top_margin)
 
     filename = save_dir / f"{experiment}_overview_stacked.png"
     plt.savefig(filename, dpi=150, bbox_inches="tight")
