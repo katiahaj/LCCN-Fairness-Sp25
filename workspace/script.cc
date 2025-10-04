@@ -64,6 +64,7 @@ double CalculateGFairnessIndex(const std::vector<double>& throughputs)
     if (maxVal == 0) return 1.0;
     
     const double PI = 3.14159265358979323846;
+    const double k = 2.0;  // Sensitivity parameter (common value: k=2)
     double logSum = 0.0;
     
     for (const auto& x : throughputs) {
@@ -73,7 +74,7 @@ double CalculateGFairnessIndex(const std::vector<double>& throughputs)
         logSum += std::log(sineVal);
     }
     
-    return std::exp(logSum / throughputs.size());
+    return std::exp(logSum / (throughputs.size() * k));
 }
 
 std::string SerializeFlowConfig(const FlowConfig& flow)
