@@ -153,7 +153,9 @@ void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLa
 
 void CwndChangeCallback(uint32_t index, uint32_t oldCwnd, uint32_t newCwnd)
 {
-    if (index < g_cwnd.size()) g_cwnd[index] = newCwnd;
+    if (index < g_cwnd.size()) {
+        g_cwnd[index] = newCwnd;
+    }
 }
 
 void ConnectCwndTraces(uint32_t nFlows)
@@ -178,6 +180,12 @@ void ConfigureGlobalDefaults()
 {
     Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1448));
     Config::SetDefault("ns3::TcpSocket::InitialSlowStartThreshold", UintegerValue(65535));
+    
+    // Fix for CUBIC cwnd freeze: increase socket buffers to allow cwnd growth
+    // Default ~128KB is too small; set to 4MB to avoid buffer-limiting cwnd
+    Config::SetDefault("ns3::TcpSocket::SndBufSize", UintegerValue(4194304));  // 4 MB
+    Config::SetDefault("ns3::TcpSocket::RcvBufSize", UintegerValue(4194304));  // 4 MB
+    
     GlobalValue::Bind("ChecksumEnabled", BooleanValue(false));
 }
 
