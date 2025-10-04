@@ -6,7 +6,7 @@
     { "algorithm": "Cubic", "delay": "35ms", "dataRate": "3Mbps" },
     { "algorithm": "Bbr", "delay": "45ms", "dataRate": "3Mbps" }
   ],
-  "stopTime": 200.0,
+  "stopTime": 120.0,
   "bottleneckQueueSize": 15,
   "ecnEnabled": false,
   "bottleneckRate": "10Mbps",

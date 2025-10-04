@@ -7,7 +7,7 @@ import multiprocessing
 import random
 
 NUM_SIMULATIONS = 3
-MAX_WORKERS = 4
+MAX_WORKERS = 12
 
 
 # Define a worker function to run a single simulation
