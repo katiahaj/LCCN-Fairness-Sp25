@@ -1,544 +1,343 @@
-/* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
-/*
- * TCP Congestion Control Algorithm Comparison Script
- * Supports dumbbell topology with configurable clients, algorithms, rates, and start times
- */
+#include "ns3/core-module.h"
+#include "ns3/network-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/point-to-point-module.h"
+#include "ns3/applications-module.h"
+#include "ns3/point-to-point-layout-module.h"
+#include "ns3/flow-monitor-module.h"
+#include "ns3/bulk-send-application.h"
+#include "ns3/tcp-dctcp.h"
+#include "ns3/traffic-control-module.h"
 
- #include "ns3/core-module.h"
- #include "ns3/network-module.h"
- #include "ns3/internet-module.h"
- #include "ns3/point-to-point-module.h"
- #include "ns3/applications-module.h"
- #include "ns3/traffic-control-module.h"
- #include "ns3/flow-monitor-module.h"
- 
- #include <fstream>
- #include <map>
- #include <vector>
- #include <string>
- #include <set>
- #include <algorithm>
- 
- using namespace ns3;
- 
- NS_LOG_COMPONENT_DEFINE("TcpCongestionComparison");
- 
-// ============================================================================
-// Configuration Structure - Represents a single client's setup
-// ============================================================================
-struct ClientConfig {
-    std::string ccAlgorithm;  // "TcpNewReno", "TcpCubic", "TcpBbr"
-    std::string dataRate;     // Client access link bandwidth (per-flow rate limit)
-    double startTime;         // in seconds
-    uint32_t clientId;
-};
- 
-// ============================================================================
-// Unified Metrics Tracking - CWND + Flow stats over time
-// ============================================================================
-struct ClientMetrics {
-    uint32_t clientId;
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <sstream>
+#include <nlohmann/json.hpp>
+
+using namespace ns3;
+using json = nlohmann::json;
+
+NS_LOG_COMPONENT_DEFINE("TcpExperimentFramework");
+
+// Configuration structures
+struct FlowConfig {
     std::string algorithm;
-    uint32_t cwnd = 0;                    // bytes
-    double throughput = 0.0;              // Mbps (instantaneous)
-    double avgDelay = 0.0;                // ms (windowed)
-    double packetLossRate = 0.0;          // percentage (windowed)
-    uint64_t txBytes = 0;                 // cumulative
-    uint64_t rxBytes = 0;                 // cumulative
-    uint32_t txPackets = 0;               // cumulative
-    uint32_t rxPackets = 0;               // cumulative
-    uint32_t lostPackets = 0;             // cumulative
+    std::string delay;
+    std::string dataRate;
 };
 
-struct MetricsSnapshot {
-    double time;
-    std::map<uint32_t, ClientMetrics> metrics;  // Key: clientId
+struct SimulationConfig {
+    std::vector<FlowConfig> flows;
+    double stopTime;
+    uint32_t bottleneckQueueSize;
+    bool ecnEnabled;
+    std::string bottleneckRate;
+    std::string bottleneckDelay;
+    std::string outputFile;
 };
 
-struct ClientState {
-    std::string algorithm;
-    Ipv4Address ipAddress;
-    FlowId flowId;
-    uint32_t latestCwnd = 0;
-};
+// Global state for tracing
+Ptr<FlowMonitor> g_monitor;
+FlowMonitorHelper* g_flowMonitorHelper;
+NodeContainer g_senderNodes;
+Ipv4InterfaceContainer g_senderInterfaces;
+std::vector<uint32_t> g_cwnd;
+std::ofstream* g_outputFile;
 
-std::vector<MetricsSnapshot> g_metricsSnapshots;
-std::map<uint32_t, ClientState> g_clientState;
-double g_sampleInterval = 0.1;
-
-Ptr<FlowMonitor> g_flowMonitor;
-Ptr<Ipv4FlowClassifier> g_classifier;
-
-// Previous flow stats for delta calculations
-struct PreviousFlowStats {
-    uint64_t rxBytes = 0;
-    uint32_t rxPackets = 0;
-    uint32_t txPackets = 0;
-    uint32_t lostPackets = 0;
-    Time lastRxTime = Seconds(0);
-    int64_t delaySum = 0;  // in nanoseconds
-};
-std::map<FlowId, PreviousFlowStats> g_previousStats;
-
-static void CwndChangeCallback(uint32_t clientId, uint32_t oldCwnd, uint32_t newCwnd) {
-    g_clientState[clientId].latestCwnd = newCwnd;
+// Helper Functions
+double CalculateJainsFairnessIndex(const std::vector<double>& throughputs)
+{
+    double sum = 0, sumOfSquares = 0;
+    for (const auto& x : throughputs) { sum += x; sumOfSquares += x * x; }
+    if (sumOfSquares == 0) return 1.0;
+    return (sum * sum) / (throughputs.size() * sumOfSquares);
 }
 
-static void SampleMetrics() {
-    MetricsSnapshot snapshot;
-    snapshot.time = Simulator::Now().GetSeconds();
+double CalculateGFairnessIndex(const std::vector<double>& throughputs)
+{
+    if (throughputs.empty()) return 1.0;
     
-    // Initialize metrics for all clients (maintains invariant)
-    for (const auto& entry : g_clientState) {
-        uint32_t clientId = entry.first;
-        const ClientState& state = entry.second;
-        ClientMetrics& metrics = snapshot.metrics[clientId];
-        
-        metrics.clientId = clientId;
-        metrics.algorithm = state.algorithm;
-        metrics.cwnd = state.latestCwnd;
+    double maxVal = *std::max_element(throughputs.begin(), throughputs.end());
+    if (maxVal == 0) return 1.0;
+    
+    const double PI = 3.14159265358979323846;
+    double logSum = 0.0;
+    
+    for (const auto& x : throughputs) {
+        double ratio = x / (2.0 * maxVal);
+        double sineVal = std::sin(PI * ratio);
+        if (sineVal <= 0) return 0.0;
+        logSum += std::log(sineVal);
     }
     
-    // Sample flow monitor stats
-    if (!g_flowMonitor) {
-        g_metricsSnapshots.push_back(snapshot);
-        if (Simulator::Now() < Simulator::GetMaximumSimulationTime()) {
-            Simulator::Schedule(Seconds(g_sampleInterval), &SampleMetrics);
-        }
-        return;
+    return std::exp(logSum / throughputs.size());
+}
+
+std::string SerializeFlowConfig(const FlowConfig& flow)
+{
+    std::ostringstream oss;
+    oss << flow.algorithm << "_d" << flow.delay << "_r" << flow.dataRate;
+    return oss.str();
+}
+
+SimulationConfig ParseConfig(const std::string& jsonString)
+{
+    json j = json::parse(jsonString);
+    
+    SimulationConfig config;
+    config.stopTime = j.value("stopTime", 200.0);
+    config.bottleneckQueueSize = j.value("bottleneckQueueSize", 10);
+    config.ecnEnabled = j.value("ecnEnabled", false);
+    config.bottleneckRate = j.value("bottleneckRate", "10Mbps");
+    config.bottleneckDelay = j.value("bottleneckDelay", "20ms");
+    config.outputFile = j.value("outputFile", "scratch/workspace/results.csv");
+    
+    for (const auto& flow : j["flows"]) {
+        FlowConfig fc;
+        fc.algorithm = flow["algorithm"];
+        fc.delay = flow.value("delay", "5ms");
+        fc.dataRate = flow.value("dataRate", "1000Mbps");
+        config.flows.push_back(fc);
     }
     
-    g_flowMonitor->CheckForLostPackets();
-    std::map<FlowId, FlowMonitor::FlowStats> stats = g_flowMonitor->GetFlowStats();
+    return config;
+}
+
+SimulationConfig LoadConfigFromFile(const std::string& filename)
+{
+    std::ifstream file(filename);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return ParseConfig(buffer.str());
+}
+
+void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLabels)
+{
+    static std::map<FlowId, uint64_t> lastReceivedBytes;
     
-    for (const auto& entry : g_clientState) {
-        uint32_t clientId = entry.first;
-        FlowId flowId = entry.second.flowId;
-        ClientMetrics& metrics = snapshot.metrics[clientId];
-        
-        auto statsIt = stats.find(flowId);
-        if (statsIt == stats.end()) {
-            continue;
+    g_monitor->CheckForLostPackets();
+    auto stats = g_monitor->GetFlowStats();
+    auto classifier = DynamicCast<Ipv4FlowClassifier>(g_flowMonitorHelper->GetClassifier());
+    
+    double timeInSeconds = Simulator::Now().GetSeconds();
+    size_t nFlows = g_senderInterfaces.GetN();
+    std::vector<double> throughputs(nFlows, 0.0);
+    std::vector<uint32_t> losses(nFlows, 0);
+    
+    for (const auto& [flowId, flowStats] : stats) {
+        auto fiveTuple = classifier->FindFlow(flowId);
+        for (uint32_t i = 0; i < nFlows; ++i) {
+            if (g_senderInterfaces.GetAddress(i) != fiveTuple.sourceAddress) continue;
+            
+            throughputs[i] = (flowStats.rxBytes - lastReceivedBytes[flowId]) / interval;
+            losses[i] = flowStats.txPackets - flowStats.rxPackets;
+            lastReceivedBytes[flowId] = flowStats.rxBytes;
+            break;
         }
-        
-        const FlowMonitor::FlowStats& currentStats = statsIt->second;
-        PreviousFlowStats& prevStats = g_previousStats[flowId];
-        
-        uint64_t deltaRxBytes = currentStats.rxBytes - prevStats.rxBytes;
-        uint32_t deltaRxPackets = currentStats.rxPackets - prevStats.rxPackets;
-        uint32_t deltaTxPackets = currentStats.txPackets - prevStats.txPackets;
-        uint32_t deltaLostPackets = currentStats.lostPackets - prevStats.lostPackets;
-        
-        metrics.throughput = (deltaRxBytes * 8.0) / (g_sampleInterval * 1e6);
-        
-        if (deltaRxPackets > 0) {
-            int64_t deltaDelaySum = currentStats.delaySum.GetNanoSeconds() - prevStats.delaySum;
-            metrics.avgDelay = (deltaDelaySum / 1e6) / deltaRxPackets;
-        }
-        
-        if (deltaTxPackets > 0) {
-            metrics.packetLossRate = (deltaLostPackets * 100.0) / deltaTxPackets;
-        }
-        
-        metrics.txBytes = currentStats.txBytes;
-        metrics.rxBytes = currentStats.rxBytes;
-        metrics.txPackets = currentStats.txPackets;
-        metrics.rxPackets = currentStats.rxPackets;
-        metrics.lostPackets = currentStats.lostPackets;
-        
-        prevStats.rxBytes = currentStats.rxBytes;
-        prevStats.rxPackets = currentStats.rxPackets;
-        prevStats.txPackets = currentStats.txPackets;
-        prevStats.lostPackets = currentStats.lostPackets;
-        prevStats.delaySum = currentStats.delaySum.GetNanoSeconds();
     }
     
-    g_metricsSnapshots.push_back(snapshot);
+    double jainsFairness = CalculateJainsFairnessIndex(throughputs);
+    double gFairness = CalculateGFairnessIndex(throughputs);
     
-    if (Simulator::Now() < Simulator::GetMaximumSimulationTime()) {
-        Simulator::Schedule(Seconds(g_sampleInterval), &SampleMetrics);
+    *g_outputFile << timeInSeconds;
+    for (const auto& val : throughputs) *g_outputFile << "," << val;
+    for (const auto& val : losses) *g_outputFile << "," << val;
+    for (const auto& val : g_cwnd) *g_outputFile << "," << val;
+    *g_outputFile << "," << jainsFairness << "," << gFairness << std::endl;
+    
+    Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval, flowLabels);
+}
+
+void CwndChangeCallback(uint32_t index, uint32_t oldCwnd, uint32_t newCwnd)
+{
+    if (index < g_cwnd.size()) {
+        g_cwnd[index] = newCwnd;
     }
 }
- 
- // ============================================================================
- // CSV Output Functions
- // ============================================================================
-static void WriteUnifiedMetricsToCSV(const std::string& filename, 
-                                     const std::vector<MetricsSnapshot>& snapshots) {
-    if (snapshots.empty()) {
-        return;
+
+void ConnectCwndTraces(uint32_t nFlows)
+{
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        std::string path = "/NodeList/" + std::to_string(g_senderNodes.Get(i)->GetId()) + 
+                          "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
+        Config::ConnectWithoutContext(path, MakeBoundCallback(&CwndChangeCallback, i));
     }
-    
-    std::ofstream outFile(filename);
-    
-    std::vector<uint32_t> clientIds;
-    for (const auto& entry : snapshots[0].metrics) {
-        clientIds.push_back(entry.first);
-    }
-    std::sort(clientIds.begin(), clientIds.end());
-    
-    outFile << "Time_s";
-    for (uint32_t clientId : clientIds) {
-        const ClientMetrics& m = snapshots[0].metrics.at(clientId);
-        std::string prefix = "Client" + std::to_string(clientId) + "_" + m.algorithm;
-        outFile << "," << prefix << "_CWND_bytes"
-                << "," << prefix << "_Throughput_Mbps"
-                << "," << prefix << "_AvgDelay_ms"
-                << "," << prefix << "_PacketLossRate_Percent"
-                << "," << prefix << "_TxBytes"
-                << "," << prefix << "_RxBytes"
-                << "," << prefix << "_TxPackets"
-                << "," << prefix << "_RxPackets"
-                << "," << prefix << "_LostPackets";
-    }
-    outFile << "\n";
-    
-    for (const auto& snapshot : snapshots) {
-        outFile << snapshot.time;
-        
-        for (uint32_t clientId : clientIds) {
-            const ClientMetrics& m = snapshot.metrics.at(clientId);
-            outFile << "," << m.cwnd
-                    << "," << m.throughput
-                    << "," << m.avgDelay
-                    << "," << m.packetLossRate
-                    << "," << m.txBytes
-                    << "," << m.rxBytes
-                    << "," << m.txPackets
-                    << "," << m.rxPackets
-                    << "," << m.lostPackets;
-        }
-        outFile << "\n";
-    }
-    
-    outFile.close();
 }
- 
- // ============================================================================
- // Topology Setup
- // ============================================================================
- static void ConfigureTcpAlgorithm(uint32_t nodeId, const std::string& algorithm) {
-     std::string tcpType = "ns3::" + algorithm;
-     Config::Set("/NodeList/" + std::to_string(nodeId) + "/$ns3::TcpL4Protocol/SocketType",
-                 TypeIdValue(TypeId::LookupByName(tcpType)));
- }
- 
- // ============================================================================
- // Main Simulation Function
- // ============================================================================
- int main(int argc, char *argv[]) {
-     // ========================================================================
-     // Default Configuration
-     // ========================================================================
-     double simulationTime = 60.0;  // seconds
-     std::string bottleneckBandwidth = "30Mbps";
-     std::string bottleneckDelay = "10ms";
-     std::string accessLinkBandwidth = "100Mbps";
-     std::string accessLinkDelay = "1ms";
-     uint32_t bottleneckQueueSize = 50;  // packets (roughly 1× BDP for proper congestion signals)
-     std::string outputPrefix = "scratch/workspace/tcp_comparison";
-     
-    // Available TCP algorithms: TcpNewReno, TcpReno, TcpCubic, TcpBbr, TcpDctcp, 
-    // TcpHighSpeed, TcpHtcp, TcpVegas, TcpScalable, TcpVeno, TcpBic, TcpYeah, TcpIllinois, TcpWestwood, TcpWestwoodPlus
+
+void WriteOutputHeader(const std::vector<std::string>& flowLabels)
+{
+    *g_outputFile << "Time";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Bps";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_PktLoss";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Cwnd";
+    *g_outputFile << ",JainsFairnessIndex,GFairnessIndex" << std::endl;
+}
+
+void ConfigureGlobalDefaults()
+{
+    Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1448));
+    Config::SetDefault("ns3::TcpSocket::InitialSlowStartThreshold", UintegerValue(65535));
     
-    // ========================================================================
-    // Example Configurations - Uncomment one scenario at a time
-    // ========================================================================
+    // Fix for CUBIC cwnd freeze: increase socket buffers to allow cwnd growth
+    // Default ~128KB is too small; set to 4MB to avoid buffer-limiting cwnd
+    Config::SetDefault("ns3::TcpSocket::SndBufSize", UintegerValue(4194304));  // 4 MB
+    Config::SetDefault("ns3::TcpSocket::RcvBufSize", UintegerValue(4194304));  // 4 MB
     
-    // Scenario 1: NewReno vs NewReno (Fair Sharing)
-    // Bottleneck: 30Mbps, Queue: 50 packets (1×BDP), Expected: ~15Mbps each
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpNewReno", "30Mbps", 0.0, 0},
-    //     {"TcpNewReno", "30Mbps", 0.0, 1}
-    // };
+    GlobalValue::Bind("ChecksumEnabled", BooleanValue(false));
+}
+
+void ConfigureEcnIfNeeded(bool ecnEnabled)
+{
+    if (!ecnEnabled) return;
     
-    // Scenario 2: NewReno vs NewReno (Asymmetric rates, both bottlenecked)
-    // Bottleneck: 30Mbps, Queue: 50 packets, Flow0 capped at 20Mbps, Flow1 at 15Mbps
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpNewReno", "20Mbps", 0.0, 0},
-    //     {"TcpNewReno", "15Mbps", 0.0, 1}
-    // };
+    Config::SetDefault("ns3::TcpL4Protocol::SocketType", StringValue("ns3::TcpDctcp"));
+    Config::SetDefault("ns3::RedQueueDisc::UseEcn", BooleanValue(true));
+}
+
+void SetTcpAlgorithm(Ptr<Node> node, const std::string& algorithm)
+{
+    TypeId tcpTid = TypeId::LookupByName("ns3::Tcp" + algorithm);
+    node->GetObject<TcpL4Protocol>()->SetAttribute("SocketType", TypeIdValue(tcpTid));
+}
+
+int main(int argc, char* argv[])
+{
+    ConfigureGlobalDefaults();
     
-    // Scenario 3: Reno vs Reno (Fair Sharing)
-    // Bottleneck: 30Mbps, Queue: 50 packets, Expected: ~15Mbps each
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpReno", "30Mbps", 0.0, 0},
-    //     {"TcpReno", "30Mbps", 0.0, 1}
-    // };
+    std::string configJson = "";
+    std::string configFile = "";
+    uint32_t seed = 1;
     
-    // Scenario 4: Cubic vs Cubic (Fair Sharing, can handle larger queues)
-    // Bottleneck: 30Mbps, Queue: 50-100 packets work well, Expected: ~15Mbps each
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpCubic", "30Mbps", 0.0, 0},
-    //     {"TcpCubic", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 5: Cubic vs Cubic (Asymmetric rates)
-    // Bottleneck: 50Mbps, Queue: 75 packets, Flow0 capped at 35Mbps, Flow1 at 20Mbps
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpCubic", "35Mbps", 0.0, 0},
-    //     {"TcpCubic", "20Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 6: BBR vs BBR (Known to be unfair! One flow often dominates)
-    // Bottleneck: 30Mbps, Queue: 25-50 packets, Expected: Unequal sharing (BBR flaw)
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpBbr", "30Mbps", 0.0, 0},
-    //     {"TcpBbr", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 7: BBR vs BBR (Staggered start - reduces unfairness)
-    // Bottleneck: 30Mbps, Queue: 50 packets, Start times offset
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpBbr", "30Mbps", 0.0, 0},
-    //     {"TcpBbr", "30Mbps", 2.0, 1}  // Start 2s later
-    // };
-    
-    // Scenario 8: NewReno vs Cubic (Fairly balanced)
-    // Bottleneck: 30Mbps, Queue: 50 packets, Both compete fairly
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpNewReno", "30Mbps", 0.0, 0},
-    //     {"TcpCubic", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 9: NewReno vs BBR (BBR tends to dominate)
-    // Bottleneck: 30Mbps, Queue: 50 packets, BBR gets 20-25Mbps, NewReno gets rest
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpNewReno", "30Mbps", 0.0, 0},
-    //     {"TcpBbr", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 10: Cubic vs BBR (BBR slightly aggressive)
-    // Bottleneck: 30Mbps, Queue: 50 packets, BBR gets slight advantage
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpCubic", "30Mbps", 0.0, 0},
-    //     {"TcpBbr", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 11: Reno vs NewReno (NewReno slightly better)
-    // Bottleneck: 30Mbps, Queue: 50 packets, NewReno recovers faster from loss
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpReno", "30Mbps", 0.0, 0},
-    //     {"TcpNewReno", "30Mbps", 0.0, 1}
-    // };
-    
-    // Scenario 12: High BDP scenario (Long distance, high bandwidth)
-    // Bottleneck: 100Mbps, Delay: 50ms, Queue: 400 packets (1×BDP), Cubic excels here
-    // Note: Change bottleneckBandwidth="100Mbps" and bottleneckDelay="50ms" for this
-    // std::vector<ClientConfig> clientConfigs = {
-    //     {"TcpCubic", "100Mbps", 0.0, 0},
-    //     {"TcpNewReno", "100Mbps", 0.0, 1}
-    // };
-    
-    // Current Active Configuration
-    std::vector<ClientConfig> clientConfigs = {
-        {"TcpCubic", "50Mbps", 0.0, 0},
-        {"TcpNewReno", "10Mbps", 0.0, 1}
-    };
-     
-     // ========================================================================
-     // Command Line Parsing
-     // ========================================================================
     CommandLine cmd;
-    cmd.AddValue("simTime", "Simulation time in seconds", simulationTime);
-    cmd.AddValue("bottleneckBw", "Bottleneck bandwidth", bottleneckBandwidth);
-    cmd.AddValue("bottleneckDelay", "Bottleneck delay", bottleneckDelay);
-    cmd.AddValue("queueSize", "Bottleneck queue size in packets", bottleneckQueueSize);
-    cmd.AddValue("outputPrefix", "Prefix for output files", outputPrefix);
-    cmd.AddValue("sampleInterval", "Metrics sampling interval in seconds", g_sampleInterval);
+    cmd.AddValue("config", "JSON configuration string", configJson);
+    cmd.AddValue("configFile", "JSON configuration file path", configFile);
+    cmd.AddValue("seed", "Random seed for simulation", seed);
     cmd.Parse(argc, argv);
-     
-     // ========================================================================
-     // Setup: Enable logging and configure TCP defaults
-     // ========================================================================
-     Time::SetResolution(Time::NS);
-     
-     Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1448));
-     Config::SetDefault("ns3::TcpSocket::DelAckCount", UintegerValue(1));
-     Config::SetDefault("ns3::DropTailQueue<Packet>::MaxSize", 
-                        QueueSizeValue(QueueSize(QueueSizeUnit::PACKETS, bottleneckQueueSize)));
-     
-     // ========================================================================
-     // Create Nodes
-     // ========================================================================
-     uint32_t numClients = clientConfigs.size();
-     
-     NodeContainer clients;
-     clients.Create(numClients);
-     
-     NodeContainer routers;
-     routers.Create(2);  // bottleneck routers
-     
-     NodeContainer servers;
-     servers.Create(numClients);
-     
-     // ========================================================================
-     // Install Internet Stack with per-client TCP algorithm
-     // ========================================================================
-     InternetStackHelper stack;
-     
-     // Install on routers and servers with default TCP
-     stack.Install(routers);
-     stack.Install(servers);
-     
-     // Install on clients with specific TCP algorithms
-     for (uint32_t i = 0; i < numClients; ++i) {
-         InternetStackHelper clientStack;
-         clientStack.Install(clients.Get(i));
-         ConfigureTcpAlgorithm(clients.Get(i)->GetId(), clientConfigs[i].ccAlgorithm);
-     }
-     
-    // ========================================================================
-    // Create Links - Dumbbell Topology
-    // ========================================================================
-    PointToPointHelper bottleneckLink;
-    bottleneckLink.SetDeviceAttribute("DataRate", StringValue(bottleneckBandwidth));
-    bottleneckLink.SetChannelAttribute("Delay", StringValue(bottleneckDelay));
     
-    // Client to left router connections - each with configured dataRate
-    std::vector<NetDeviceContainer> clientDevices;
-    for (uint32_t i = 0; i < numClients; ++i) {
-        PointToPointHelper clientLink;
-        clientLink.SetDeviceAttribute("DataRate", StringValue(clientConfigs[i].dataRate));
-        clientLink.SetChannelAttribute("Delay", StringValue(accessLinkDelay));
-        NetDeviceContainer link = clientLink.Install(clients.Get(i), routers.Get(0));
-        clientDevices.push_back(link);
+    RngSeedManager::SetSeed(seed);
+    
+    // Load configuration (file takes precedence)
+    SimulationConfig config = configFile.empty() ? ParseConfig(configJson) : LoadConfigFromFile(configFile);
+    
+    uint32_t nFlows = config.flows.size();
+    g_cwnd.resize(nFlows, 0);
+    
+    ConfigureEcnIfNeeded(config.ecnEnabled);
+    
+    // Create topology
+    NodeContainer receiverNodes, routerNodes;
+    g_senderNodes.Create(nFlows);
+    receiverNodes.Create(nFlows);
+    routerNodes.Create(2);
+    
+    Ptr<Node> leftRouter = routerNodes.Get(0);
+    Ptr<Node> rightRouter = routerNodes.Get(1);
+    
+    // Setup network devices
+    PointToPointHelper p2pLeaf, p2pRouter;
+    p2pRouter.SetDeviceAttribute("DataRate", StringValue(config.bottleneckRate));
+    p2pRouter.SetChannelAttribute("Delay", StringValue(config.bottleneckDelay));
+    
+    NetDeviceContainer senderDevices, receiverDevices;
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        p2pLeaf.SetDeviceAttribute("DataRate", StringValue(config.flows[i].dataRate));
+        p2pLeaf.SetChannelAttribute("Delay", StringValue(config.flows[i].delay));
+        senderDevices.Add(p2pLeaf.Install(g_senderNodes.Get(i), leftRouter).Get(0));
     }
     
-    // Bottleneck link
-    NetDeviceContainer bottleneckDevices = bottleneckLink.Install(routers.Get(0), routers.Get(1));
-    
-    // Right router to server connections - use high bandwidth (no rate limiting needed on return path)
-    PointToPointHelper serverLink;
-    serverLink.SetDeviceAttribute("DataRate", StringValue(accessLinkBandwidth));
-    serverLink.SetChannelAttribute("Delay", StringValue(accessLinkDelay));
-    
-    std::vector<NetDeviceContainer> serverDevices;
-    for (uint32_t i = 0; i < numClients; ++i) {
-        NetDeviceContainer link = serverLink.Install(routers.Get(1), servers.Get(i));
-        serverDevices.push_back(link);
-    }
-     
-     // ========================================================================
-     // Assign IP Addresses
-     // ========================================================================
-     Ipv4AddressHelper address;
-     std::vector<Ipv4InterfaceContainer> clientInterfaces;
-     std::vector<Ipv4InterfaceContainer> serverInterfaces;
-     
-    // Client links
-    for (uint32_t i = 0; i < numClients; ++i) {
-        std::ostringstream subnet;
-        subnet << "10.1." << (i + 1) << ".0";
-        address.SetBase(subnet.str().c_str(), "255.255.255.0");
-        clientInterfaces.push_back(address.Assign(clientDevices[i]));
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        p2pLeaf.SetDeviceAttribute("DataRate", StringValue(config.flows[i].dataRate));
+        p2pLeaf.SetChannelAttribute("Delay", StringValue("5ms"));
+        receiverDevices.Add(p2pLeaf.Install(receiverNodes.Get(i), rightRouter).Get(0));
     }
     
-    // Initialize client state
-    for (uint32_t i = 0; i < numClients; ++i) {
-        uint32_t clientId = clientConfigs[i].clientId;
-        g_clientState[clientId].algorithm = clientConfigs[i].ccAlgorithm;
-        g_clientState[clientId].ipAddress = clientInterfaces[i].GetAddress(0);
+    NetDeviceContainer routerDevices = p2pRouter.Install(leftRouter, rightRouter);
+    
+    // Install Internet stack
+    InternetStackHelper stack;
+    stack.Install(g_senderNodes);
+    stack.Install(receiverNodes);
+    stack.Install(routerNodes);
+    
+    // Configure queue discipline
+    TrafficControlHelper tch;
+    if (config.ecnEnabled) {
+        tch.SetRootQueueDisc("ns3::RedQueueDisc", "MaxSize", 
+                            StringValue(std::to_string(config.bottleneckQueueSize) + "p"));
+    } else {
+        tch.SetRootQueueDisc("ns3::FifoQueueDisc", "MaxSize", 
+                            StringValue(std::to_string(config.bottleneckQueueSize) + "p"));
+    }
+    tch.Install(routerDevices);
+    
+    // Set TCP algorithms per flow
+    if (!config.ecnEnabled) {
+        for (uint32_t i = 0; i < nFlows; ++i) {
+            SetTcpAlgorithm(g_senderNodes.Get(i), config.flows[i].algorithm);
+        }
     }
     
-    // Bottleneck link
-     address.SetBase("10.2.1.0", "255.255.255.0");
-     Ipv4InterfaceContainer bottleneckInterfaces = address.Assign(bottleneckDevices);
-     
-     // Server links
-     for (uint32_t i = 0; i < numClients; ++i) {
-         std::ostringstream subnet;
-         subnet << "10.3." << (i + 1) << ".0";
-         address.SetBase(subnet.str().c_str(), "255.255.255.0");
-         serverInterfaces.push_back(address.Assign(serverDevices[i]));
-     }
-     
-     // Enable routing
-     Ipv4GlobalRoutingHelper::PopulateRoutingTables();
-     
-     // ========================================================================
-     // Install Applications
-     // ========================================================================
-     uint16_t port = 50000;
-     
-     // Install sink applications on servers
-     for (uint32_t i = 0; i < numClients; ++i) {
-         Address sinkLocalAddress(InetSocketAddress(Ipv4Address::GetAny(), port + i));
-         PacketSinkHelper sinkHelper("ns3::TcpSocketFactory", sinkLocalAddress);
-         ApplicationContainer sinkApp = sinkHelper.Install(servers.Get(i));
-         sinkApp.Start(Seconds(0.0));
-         sinkApp.Stop(Seconds(simulationTime));
-     }
-     
-    // Install bulk send applications on clients
-    for (uint32_t i = 0; i < numClients; ++i) {
-        Address serverAddress(InetSocketAddress(serverInterfaces[i].GetAddress(1), port + i));
-        BulkSendHelper sourceHelper("ns3::TcpSocketFactory", serverAddress);
-        sourceHelper.SetAttribute("MaxBytes", UintegerValue(0));
-        
-        ApplicationContainer sourceApp = sourceHelper.Install(clients.Get(i));
-        sourceApp.Start(Seconds(clientConfigs[i].startTime));
-        sourceApp.Stop(Seconds(simulationTime));
-        
-        Simulator::Schedule(Seconds(clientConfigs[i].startTime + 0.001), [i, &clientConfigs, &clients]() {
-            Ptr<Node> node = clients.Get(i);
-            Ptr<Application> app = node->GetApplication(0);
-            Ptr<BulkSendApplication> bulkSend = DynamicCast<BulkSendApplication>(app);
-            if (!bulkSend) {
-                return;
-            }
-            
-            Ptr<Socket> socket = bulkSend->GetSocket();
-            if (!socket) {
-                return;
-            }
-            
-            uint32_t clientId = clientConfigs[i].clientId;
-            socket->TraceConnectWithoutContext("CongestionWindow", 
-                MakeBoundCallback(&CwndChangeCallback, clientId));
-        });
+    // Assign IP addresses
+    Ipv4AddressHelper leftIp, rightIp, routerIp;
+    leftIp.SetBase("10.1.0.0", "255.255.255.0");
+    rightIp.SetBase("10.2.0.0", "255.255.255.0");
+    routerIp.SetBase("10.3.1.0", "255.255.255.0");
+    
+    Ipv4InterfaceContainer receiverInterfaces;
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        NetDeviceContainer link(senderDevices.Get(i), leftRouter->GetDevice(i));
+        Ipv4InterfaceContainer ifaces = leftIp.Assign(link);
+        g_senderInterfaces.Add(ifaces.Get(0));
+        leftIp.NewNetwork();
     }
     
-    // ========================================================================
-    // Install Flow Monitor
-    // ========================================================================
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        NetDeviceContainer link(receiverDevices.Get(i), rightRouter->GetDevice(i));
+        Ipv4InterfaceContainer ifaces = rightIp.Assign(link);
+        receiverInterfaces.Add(ifaces.Get(0));
+        rightIp.NewNetwork();
+    }
+    
+    routerIp.Assign(routerDevices);
+    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+    
+    // Setup applications
+    uint16_t sinkPort = 8080;
+    PacketSinkHelper sinkHelper("ns3::TcpSocketFactory", InetSocketAddress(Ipv4Address::GetAny(), sinkPort));
+    sinkHelper.Install(receiverNodes).Start(Seconds(0.2));
+    
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        BulkSendHelper senderHelper("ns3::TcpSocketFactory", 
+                                   InetSocketAddress(receiverInterfaces.GetAddress(i), sinkPort));
+        senderHelper.SetAttribute("MaxBytes", UintegerValue(0));
+        senderHelper.Install(g_senderNodes.Get(i)).Start(Seconds(0.2));
+    }
+    
+    // Setup monitoring and output
     FlowMonitorHelper flowmonHelper;
-    g_flowMonitor = flowmonHelper.InstallAll();
-    g_classifier = DynamicCast<Ipv4FlowClassifier>(flowmonHelper.GetClassifier());
+    g_monitor = flowmonHelper.InstallAll();
+    g_flowMonitorHelper = &flowmonHelper;
     
-    Simulator::Schedule(Seconds(0.1), []() {
-        g_flowMonitor->CheckForLostPackets();
-        std::map<FlowId, FlowMonitor::FlowStats> stats = g_flowMonitor->GetFlowStats();
-        
-        for (const auto& flow : stats) {
-            Ipv4FlowClassifier::FiveTuple t = g_classifier->FindFlow(flow.first);
-            
-            for (auto& clientEntry : g_clientState) {
-                if (clientEntry.second.ipAddress == t.sourceAddress) {
-                    clientEntry.second.flowId = flow.first;
-                    break;
-                }
-            }
-        }
-    });
-    
-    // ========================================================================
-    // Start Periodic Metrics Sampling
-    // ========================================================================
-    // Schedule first sample slightly after earliest client starts
-    double firstSampleTime = clientConfigs[0].startTime;
-    for (const auto& config : clientConfigs) {
-        if (config.startTime < firstSampleTime) {
-            firstSampleTime = config.startTime;
-        }
+    std::vector<std::string> flowLabels;
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        flowLabels.push_back(SerializeFlowConfig(config.flows[i]) + "_" + std::to_string(i + 1));
     }
-    Simulator::Schedule(Seconds(firstSampleTime + 0.1), &SampleMetrics);
     
-    Simulator::Stop(Seconds(simulationTime));
+    std::ofstream outputFileStream(config.outputFile);
+    g_outputFile = &outputFileStream;
+    WriteOutputHeader(flowLabels);
+    
+    Simulator::Schedule(Seconds(0.3), &ConnectCwndTraces, nFlows);
+    Simulator::Schedule(Seconds(0.4), &RecordPeriodicStats, 0.1, flowLabels);
+    
+    Simulator::Stop(Seconds(config.stopTime));
     Simulator::Run();
-    
-    WriteUnifiedMetricsToCSV(outputPrefix + "_results.csv", g_metricsSnapshots);
-    
     Simulator::Destroy();
+    
+    outputFileStream.close();
+    std::cout << "Simulation finished. Results saved to " << config.outputFile << std::endl;
     return 0;
 }
