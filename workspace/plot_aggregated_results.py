@@ -56,15 +56,44 @@ def plot_metric_group(
     """Plot all flow columns that share the same metric suffix on one chart."""
     plt.figure(figsize=(10, 6))
 
+    # Determine smoothing based on metric type
+    if metric_suffix == "Bps":
+        # Throughput: 0.5 second window (5 samples) - preserves bursts
+        smooth_window = 5
+    elif metric_suffix == "Cwnd":
+        # CWND: 0.3 second window (3 samples) - preserves BBR probing and drops
+        smooth_window = 3
+    else:
+        smooth_window = None
+
     for col in cols:
         label = col.rsplit("_", 1)[0]  # everything except the metric suffix
-        plt.plot(df["Time"], df[col], label=label, linewidth=2)
+
+        if smooth_window:
+            # Plot smoothed data with transparency for overlap visibility
+            smoothed = (
+                df[col].rolling(window=smooth_window, center=True, min_periods=1).mean()
+            )
+            plt.plot(df["Time"], smoothed, label=label, linewidth=2, alpha=0.7)
+        else:
+            plt.plot(df["Time"], df[col], label=label, linewidth=2, alpha=0.7)
 
     plt.xlabel("Time (seconds)")
     ylabel = UNIT_LABELS.get(metric_suffix, metric_suffix)
     plt.ylabel(ylabel)
     plt.title(f"{experiment} - {ylabel}")
-    plt.legend()
+
+    # For smoothed plots, adjust legend to hide raw data entries
+    if smooth_window:
+        handles, labels = plt.gca().get_legend_handles_labels()
+        # Keep only the smoothed entries (skip "raw" labels)
+        filtered = [(h, l) for h, l in zip(handles, labels) if "(raw)" not in l]
+        if filtered:
+            handles, labels = zip(*filtered)
+            plt.legend(handles, labels)
+    else:
+        plt.legend()
+
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
 
@@ -139,9 +168,28 @@ def create_stacked_overview(
     # Plot flow metric groups
     for metric_suffix, cols in metric_groups.items():
         ax = axes[plot_idx]
+
+        # Determine smoothing based on metric type
+        if metric_suffix == "Bps":
+            smooth_window = 5  # 0.5 seconds
+        elif metric_suffix == "Cwnd":
+            smooth_window = 3  # 0.3 seconds
+        else:
+            smooth_window = None
+
         for col in cols:
             label = col.rsplit("_", 1)[0]
-            ax.plot(df["Time"], df[col], label=label, linewidth=2)
+
+            if smooth_window:
+                # Apply smoothing for throughput and cwnd
+                smoothed = (
+                    df[col]
+                    .rolling(window=smooth_window, center=True, min_periods=1)
+                    .mean()
+                )
+                ax.plot(df["Time"], smoothed, label=label, linewidth=2, alpha=0.7)
+            else:
+                ax.plot(df["Time"], df[col], label=label, linewidth=2, alpha=0.7)
 
         ax.set_ylabel(UNIT_LABELS.get(metric_suffix, metric_suffix))
         ax.legend(loc="upper right")
