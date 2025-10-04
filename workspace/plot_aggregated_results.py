@@ -58,42 +58,28 @@ def plot_metric_group(
 
     # Determine smoothing based on metric type
     if metric_suffix == "Bps":
-        # Throughput: 0.5 second window (5 samples) - preserves bursts
-        smooth_window = 5
+        smooth_window = 5  # 0.5 seconds
     elif metric_suffix == "Cwnd":
-        # CWND: 0.3 second window (3 samples) - preserves BBR probing and drops
-        smooth_window = 3
+        smooth_window = 3  # 0.3 seconds
     else:
         smooth_window = None
 
     for col in cols:
-        label = col.rsplit("_", 1)[0]  # everything except the metric suffix
+        label = col.rsplit("_", 1)[0]
 
         if smooth_window:
-            # Plot smoothed data with transparency for overlap visibility
             smoothed = (
                 df[col].rolling(window=smooth_window, center=True, min_periods=1).mean()
             )
-            plt.plot(df["Time"], smoothed, label=label, linewidth=2, alpha=0.7)
+            plt.plot(df["Time"], smoothed, label=label, linewidth=1, alpha=0.8)
         else:
-            plt.plot(df["Time"], df[col], label=label, linewidth=2, alpha=0.7)
+            plt.plot(df["Time"], df[col], label=label, linewidth=1, alpha=0.8)
 
     plt.xlabel("Time (seconds)")
     ylabel = UNIT_LABELS.get(metric_suffix, metric_suffix)
     plt.ylabel(ylabel)
     plt.title(f"{experiment} - {ylabel}")
-
-    # For smoothed plots, adjust legend to hide raw data entries
-    if smooth_window:
-        handles, labels = plt.gca().get_legend_handles_labels()
-        # Keep only the smoothed entries (skip "raw" labels)
-        filtered = [(h, l) for h, l in zip(handles, labels) if "(raw)" not in l]
-        if filtered:
-            handles, labels = zip(*filtered)
-            plt.legend(handles, labels)
-    else:
-        plt.legend()
-
+    plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
 
@@ -116,7 +102,12 @@ def plot_single_metrics(
             # Use rolling average with window of ~1 second (10 samples at 0.1s interval)
             smoothed = df[metric].rolling(window=10, center=True, min_periods=1).mean()
             plt.plot(
-                df["Time"], smoothed, linewidth=2, color="steelblue", label="Smoothed"
+                df["Time"],
+                smoothed,
+                linewidth=1,
+                alpha=0.8,
+                color="steelblue",
+                label="Smoothed",
             )
             plt.plot(
                 df["Time"],
@@ -128,7 +119,7 @@ def plot_single_metrics(
             )
             plt.legend()
         else:
-            plt.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+            plt.plot(df["Time"], df[metric], linewidth=1, alpha=0.8, color="steelblue")
 
         plt.xlabel("Time (seconds)")
         plt.ylabel(UNIT_LABELS.get(metric, metric))
@@ -181,15 +172,14 @@ def create_stacked_overview(
             label = col.rsplit("_", 1)[0]
 
             if smooth_window:
-                # Apply smoothing for throughput and cwnd
                 smoothed = (
                     df[col]
                     .rolling(window=smooth_window, center=True, min_periods=1)
                     .mean()
                 )
-                ax.plot(df["Time"], smoothed, label=label, linewidth=2, alpha=0.7)
+                ax.plot(df["Time"], smoothed, label=label, linewidth=1, alpha=0.8)
             else:
-                ax.plot(df["Time"], df[col], label=label, linewidth=2, alpha=0.7)
+                ax.plot(df["Time"], df[col], label=label, linewidth=1, alpha=0.8)
 
         ax.set_ylabel(UNIT_LABELS.get(metric_suffix, metric_suffix))
         ax.legend(loc="upper right")
@@ -203,9 +193,9 @@ def create_stacked_overview(
         # Apply smoothing for fairness indices
         if "Fairness" in metric or "fairness" in metric or "FairnessIndex" in metric:
             smoothed = df[metric].rolling(window=10, center=True, min_periods=1).mean()
-            ax.plot(df["Time"], smoothed, linewidth=2, color="steelblue")
+            ax.plot(df["Time"], smoothed, linewidth=1, alpha=0.8, color="steelblue")
         else:
-            ax.plot(df["Time"], df[metric], linewidth=2, color="steelblue")
+            ax.plot(df["Time"], df[metric], linewidth=1, alpha=0.8, color="steelblue")
 
         ax.set_ylabel(UNIT_LABELS.get(metric, metric))
         ax.grid(True, alpha=0.3)
