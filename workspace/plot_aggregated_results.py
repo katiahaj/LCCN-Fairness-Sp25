@@ -10,6 +10,7 @@ UNIT_LABELS = {
     "Bps": "Throughput (Bytes/s)",
     "PktLoss": "Packet Loss (pkts)",
     "Cwnd": "CWND (segments)",
+    "RTT": "RTT (ms)",
     "JainsFairnessIndex": "Jain's Fairness Index",
     "GFairnessIndex": "G's Fairness Index",
 }
@@ -37,7 +38,7 @@ def parse_flow_metrics(columns: List[str]) -> Dict[str, List[str]]:
         if col == "Time":
             continue
         parts = col.split("_")
-        if len(parts) >= 2 and parts[-1] in {"Bps", "PktLoss", "Cwnd"}:
+        if len(parts) >= 2 and parts[-1] in {"Bps", "PktLoss", "Cwnd", "RTT"}:
             suffix = parts[-1]
             metric_groups.setdefault(suffix, []).append(col)
         else:
@@ -61,6 +62,8 @@ def plot_metric_group(
         smooth_window = 5  # 0.5 seconds
     elif metric_suffix == "Cwnd":
         smooth_window = 3  # 0.3 seconds
+    elif metric_suffix == "RTT":
+        smooth_window = 5  # 0.5 seconds
     else:
         smooth_window = None
 
@@ -170,6 +173,8 @@ def create_stacked_overview(
             smooth_window = 5  # 0.5 seconds
         elif metric_suffix == "Cwnd":
             smooth_window = 3  # 0.3 seconds
+        elif metric_suffix == "RTT":
+            smooth_window = 5  # 0.5 seconds
         else:
             smooth_window = None
 

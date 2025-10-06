@@ -127,6 +127,7 @@ void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLa
     size_t nFlows = g_senderInterfaces.GetN();
     std::vector<double> throughputs(nFlows, 0.0);
     std::vector<uint32_t> losses(nFlows, 0);
+    std::vector<double> rtts(nFlows, 0.0);
     
     for (const auto& [flowId, flowStats] : stats) {
         auto fiveTuple = classifier->FindFlow(flowId);
@@ -135,6 +136,12 @@ void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLa
             
             throughputs[i] = (flowStats.rxBytes - lastReceivedBytes[flowId]) / interval;
             losses[i] = flowStats.txPackets - flowStats.rxPackets;
+            
+            // Calculate mean RTT from delaySum and rxPackets
+            if (flowStats.rxPackets > 0) {
+                rtts[i] = (flowStats.delaySum.GetMilliSeconds() / flowStats.rxPackets);
+            }
+            
             lastReceivedBytes[flowId] = flowStats.rxBytes;
             break;
         }
@@ -147,6 +154,7 @@ void RecordPeriodicStats(double interval, const std::vector<std::string>& flowLa
     for (const auto& val : throughputs) *g_outputFile << "," << val;
     for (const auto& val : losses) *g_outputFile << "," << val;
     for (const auto& val : g_cwnd) *g_outputFile << "," << val;
+    for (const auto& val : rtts) *g_outputFile << "," << val;
     *g_outputFile << "," << jainsFairness << "," << gFairness << std::endl;
     
     Simulator::Schedule(Seconds(interval), &RecordPeriodicStats, interval, flowLabels);
@@ -174,6 +182,7 @@ void WriteOutputHeader(const std::vector<std::string>& flowLabels)
     for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Bps";
     for (const auto& label : flowLabels) *g_outputFile << "," << label << "_PktLoss";
     for (const auto& label : flowLabels) *g_outputFile << "," << label << "_Cwnd";
+    for (const auto& label : flowLabels) *g_outputFile << "," << label << "_RTT";
     *g_outputFile << ",JainsFairnessIndex,GFairnessIndex" << std::endl;
 }
 
