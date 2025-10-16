@@ -1,0 +1,12 @@
+{
+  "flows": [
+    { "algorithm": "Cubic", "delay": "5ms", "dataRate": "4Mbps" },
+    { "algorithm": "Dctcp", "delay": "5ms", "dataRate": "12Mbps" }
+  ],
+  "stopTime": 120.0,
+  "bottleneckQueueSize": 10,
+  "ecnEnabled": true,
+  "bottleneckRate": "10Mbps",
+  "bottleneckDelay": "20ms",
+  "outputFile": "scratch/workspace/results.csv"
+}

@@ -3,6 +3,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
 from typing import Dict, List
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from scipy.signal import savgol_filter
 
 
 # Human-readable axis labels mapping
@@ -19,7 +21,24 @@ UNIT_LABELS = {
 def setup_plot_style():
     """Configure matplotlib and seaborn styling."""
     plt.style.use("seaborn-v0_8")
-    sns.set_palette("husl")
+
+    # Define 12 highly distinctive colors for better visibility with many flows
+    distinctive_colors = [
+        "#E63946",  # Red
+        "#1D3557",  # Dark Blue
+        "#2A9D8F",  # Teal
+        "#E76F51",  # Orange
+        "#8338EC",  # Purple
+        "#06D6A0",  # Mint Green
+        "#FFB703",  # Yellow
+        "#D62828",  # Crimson
+        "#023E8A",  # Navy Blue
+        "#00B4D8",  # Sky Blue
+        "#FF006E",  # Hot Pink
+        "#38B000",  # Bright Green
+    ]
+    sns.set_palette(distinctive_colors)
+
     plt.rcParams["figure.dpi"] = 100
     plt.rcParams["font.size"] = 10
 
@@ -55,15 +74,20 @@ def plot_metric_group(
     experiment: str,
 ):
     """Plot all flow columns that share the same metric suffix on one chart."""
-    plt.figure(figsize=(10, 6))
+    plt.figure(figsize=(16, 6))
 
-    # Determine smoothing based on metric type
+    # Determine smoothing based on metric type and number of flows
+    num_flows = len(cols)
+    use_aggressive_smoothing = num_flows > 2
+
     if metric_suffix == "Bps":
-        smooth_window = 5  # 0.5 seconds
+        smooth_window = 15 if use_aggressive_smoothing else 5
     elif metric_suffix == "Cwnd":
-        smooth_window = 3  # 0.3 seconds
+        smooth_window = 3  # Always use light smoothing for CWND
     elif metric_suffix == "RTT":
-        smooth_window = 5  # 0.5 seconds
+        smooth_window = 15 if use_aggressive_smoothing else 5
+    elif metric_suffix == "PktLoss":
+        smooth_window = 10 if use_aggressive_smoothing else None
     else:
         smooth_window = None
 
@@ -71,9 +95,19 @@ def plot_metric_group(
         label = col.rsplit("_", 1)[0]
 
         if smooth_window:
-            smoothed = (
-                df[col].rolling(window=smooth_window, center=True, min_periods=1).mean()
-            )
+            # Use light smoothing for CWND, Savitzky-Golay for others
+            if metric_suffix == "Cwnd":
+                smoothed = (
+                    df[col]
+                    .rolling(window=smooth_window, center=True, min_periods=1)
+                    .mean()
+                )
+            else:
+                # Savitzky-Golay filter: window must be odd and >= polyorder+2
+                window = smooth_window if smooth_window % 2 == 1 else smooth_window + 1
+                smoothed = savgol_filter(
+                    df[col], window_length=window, polyorder=3, mode="nearest"
+                )
             plt.plot(df["Time"], smoothed, label=label, linewidth=1, alpha=0.8)
         else:
             plt.plot(df["Time"], df[col], label=label, linewidth=1, alpha=0.8)
@@ -101,7 +135,7 @@ def plot_single_metrics(
 ):
     """Plot single metrics individually."""
     for metric in metrics:
-        plt.figure(figsize=(10, 6))
+        plt.figure(figsize=(16, 6))
 
         # Apply smoothing for fairness indices to reduce jitter
         if "Fairness" in metric or "fairness" in metric or "FairnessIndex" in metric:
@@ -168,13 +202,18 @@ def create_stacked_overview(
     for metric_suffix, cols in metric_groups.items():
         ax = axes[plot_idx]
 
-        # Determine smoothing based on metric type
+        # Determine smoothing based on metric type and number of flows
+        num_flows = len(cols)
+        use_aggressive_smoothing = num_flows > 2
+
         if metric_suffix == "Bps":
-            smooth_window = 5  # 0.5 seconds
+            smooth_window = 15 if use_aggressive_smoothing else 5
         elif metric_suffix == "Cwnd":
-            smooth_window = 3  # 0.3 seconds
+            smooth_window = 3  # Always use light smoothing for CWND
         elif metric_suffix == "RTT":
-            smooth_window = 5  # 0.5 seconds
+            smooth_window = 15 if use_aggressive_smoothing else 5
+        elif metric_suffix == "PktLoss":
+            smooth_window = 10 if use_aggressive_smoothing else None
         else:
             smooth_window = None
 
@@ -182,11 +221,21 @@ def create_stacked_overview(
             label = col.rsplit("_", 1)[0]
 
             if smooth_window:
-                smoothed = (
-                    df[col]
-                    .rolling(window=smooth_window, center=True, min_periods=1)
-                    .mean()
-                )
+                # Use light smoothing for CWND, Savitzky-Golay for others
+                if metric_suffix == "Cwnd":
+                    smoothed = (
+                        df[col]
+                        .rolling(window=smooth_window, center=True, min_periods=1)
+                        .mean()
+                    )
+                else:
+                    # Savitzky-Golay filter: window must be odd and >= polyorder+2
+                    window = (
+                        smooth_window if smooth_window % 2 == 1 else smooth_window + 1
+                    )
+                    smoothed = savgol_filter(
+                        df[col], window_length=window, polyorder=3, mode="nearest"
+                    )
                 ax.plot(df["Time"], smoothed, label=label, linewidth=1, alpha=0.8)
             else:
                 ax.plot(df["Time"], df[col], label=label, linewidth=1, alpha=0.8)
@@ -245,6 +294,9 @@ def create_stacked_overview(
 
 def process_experiment(csv_file: Path, output_dir: Path):
     """Process a single experiment CSV file."""
+    # Each process needs its own plot style setup
+    setup_plot_style()
+
     experiment = csv_file.stem.replace("avg_", "")
     print(f"Processing: {experiment}")
 
@@ -253,7 +305,7 @@ def process_experiment(csv_file: Path, output_dir: Path):
 
     if df.empty:
         print(f"  Skipping empty file: {csv_file}")
-        return
+        return experiment
 
     # Create experiment-specific output directory
     exp_dir = output_dir / experiment
@@ -274,12 +326,11 @@ def process_experiment(csv_file: Path, output_dir: Path):
     create_stacked_overview(df, metric_groups, singles, exp_dir, experiment)
 
     print(f"  Completed: {experiment}\n")
+    return experiment
 
 
 def main():
     """Main function to process all aggregated experiment files."""
-    setup_plot_style()
-
     # Find all averaged CSV files
     workspace_dir = Path("scratch/workspace")
     csv_files = list(workspace_dir.glob("avg_*.csv"))
@@ -293,13 +344,33 @@ def main():
     output_dir.mkdir(exist_ok=True)
 
     print(f"Found {len(csv_files)} experiment files to plot")
-    print(f"Output directory: {output_dir}\n")
+    print(f"Output directory: {output_dir}")
+    print("Processing with up to 12 parallel workers...\n")
 
-    # Process each experiment
-    for csv_file in sorted(csv_files):
-        process_experiment(csv_file, output_dir)
+    # Process experiments in parallel
+    max_workers = min(12, len(csv_files))
+    completed_count = 0
 
-    print("All plots generated successfully!")
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        future_to_file = {
+            executor.submit(process_experiment, csv_file, output_dir): csv_file
+            for csv_file in sorted(csv_files)
+        }
+
+        # Process completed tasks as they finish
+        for future in as_completed(future_to_file):
+            csv_file = future_to_file[future]
+            try:
+                future.result()
+                completed_count += 1
+                print(
+                    f"Progress: {completed_count}/{len(csv_files)} experiments completed"
+                )
+            except Exception as exc:
+                print(f"Error processing {csv_file.name}: {exc}")
+
+    print("\nAll plots generated successfully!")
     print(f"Check the '{output_dir}' directory for results.")
 
 
