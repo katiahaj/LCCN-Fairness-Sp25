@@ -1,0 +1,20 @@
+{
+  "flows": [
+    { "algorithm": "Cubic", "delay": "5ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "6ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "7ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "8ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "9ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "10ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "11ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "12ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "13ms", "dataRate": "8Mbps" },
+    { "algorithm": "Cubic", "delay": "14ms", "dataRate": "8Mbps" }
+  ],
+  "stopTime": 120.0,
+  "bottleneckQueueSize": 10,
+  "ecnEnabled": false,
+  "bottleneckRate": "10Mbps",
+  "bottleneckDelay": "20ms",
+  "outputFile": "scratch/workspace/results.csv"
+}
