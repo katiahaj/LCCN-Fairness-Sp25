@@ -1,0 +1,22 @@
+{
+  "flows": [
+    {
+      "algorithm": "Bbr",
+      "delay": "5ms",
+      "dataRate": "8Mbps",
+      "startTime": 0.0
+    },
+    {
+      "algorithm": "Cubic",
+      "delay": "5ms",
+      "dataRate": "8Mbps",
+      "startTime": 10.0
+    }
+  ],
+  "stopTime": 120.0,
+  "bottleneckQueueSize": 10,
+  "ecnEnabled": false,
+  "bottleneckRate": "10Mbps",
+  "bottleneckDelay": "20ms",
+  "outputFile": "scratch/workspace/results.csv"
+}
