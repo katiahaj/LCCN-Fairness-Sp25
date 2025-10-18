@@ -1,4 +1,4 @@
-Time,Bbr_d5ms_r4Mbps_1_Bps,Bbr_d5ms_r12Mbps_2_Bps,Bbr_d5ms_r4Mbps_1_PktLoss,Bbr_d5ms_r12Mbps_2_PktLoss,Bbr_d5ms_r4Mbps_1_Cwnd,Bbr_d5ms_r12Mbps_2_Cwnd,Bbr_d5ms_r4Mbps_1_RTT,Bbr_d5ms_r12Mbps_2_RTT,JainsFairnessIndex,GFairnessIndex
+Time,Bbr_d5ms_r4Mbps_offset0s_1_Bps,Bbr_d5ms_r12Mbps_offset0s_2_Bps,Bbr_d5ms_r4Mbps_offset0s_1_PktLoss,Bbr_d5ms_r12Mbps_offset0s_2_PktLoss,Bbr_d5ms_r4Mbps_offset0s_1_Cwnd,Bbr_d5ms_r12Mbps_offset0s_2_Cwnd,Bbr_d5ms_r4Mbps_offset0s_1_RTT,Bbr_d5ms_r12Mbps_offset0s_2_RTT,JainsFairnessIndex,GFairnessIndex
 0.4,301080,421080,10,7,30408,39096,46,35,0.97313,0.974401
 0.5,420000,645000,37,37,68056,85432,47,35,0.957273,0.961198
 0.6,330000,915000,52,91,85432,160728,60,46,0.819144,0.855918

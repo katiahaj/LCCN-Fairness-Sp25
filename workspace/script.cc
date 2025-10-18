@@ -27,6 +27,7 @@ struct FlowConfig {
     std::string algorithm;
     std::string delay;
     std::string dataRate;
+    double startTime;  // in seconds
 };
 
 struct SimulationConfig {
@@ -80,7 +81,8 @@ double CalculateGFairnessIndex(const std::vector<double>& throughputs)
 std::string SerializeFlowConfig(const FlowConfig& flow)
 {
     std::ostringstream oss;
-    oss << flow.algorithm << "_d" << flow.delay << "_r" << flow.dataRate;
+    oss << flow.algorithm << "_d" << flow.delay << "_r" << flow.dataRate 
+        << "_offset" << flow.startTime << "s";
     return oss.str();
 }
 
@@ -101,6 +103,7 @@ SimulationConfig ParseConfig(const std::string& jsonString)
         fc.algorithm = flow["algorithm"];
         fc.delay = flow.value("delay", "5ms");
         fc.dataRate = flow.value("dataRate", "1000Mbps");
+        fc.startTime = flow.value("startTime", 0.0);
         config.flows.push_back(fc);
     }
     
@@ -167,13 +170,11 @@ void CwndChangeCallback(uint32_t index, uint32_t oldCwnd, uint32_t newCwnd)
     }
 }
 
-void ConnectCwndTraces(uint32_t nFlows)
+void ConnectSingleCwndTrace(uint32_t flowIndex)
 {
-    for (uint32_t i = 0; i < nFlows; ++i) {
-        std::string path = "/NodeList/" + std::to_string(g_senderNodes.Get(i)->GetId()) + 
-                          "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
-        Config::ConnectWithoutContext(path, MakeBoundCallback(&CwndChangeCallback, i));
-    }
+    std::string path = "/NodeList/" + std::to_string(g_senderNodes.Get(flowIndex)->GetId()) + 
+                      "/$ns3::TcpL4Protocol/SocketList/0/CongestionWindow";
+    Config::ConnectWithoutContext(path, MakeBoundCallback(&CwndChangeCallback, flowIndex));
 }
 
 void WriteOutputHeader(const std::vector<std::string>& flowLabels)
@@ -323,7 +324,8 @@ int main(int argc, char* argv[])
         BulkSendHelper senderHelper("ns3::TcpSocketFactory", 
                                    InetSocketAddress(receiverInterfaces.GetAddress(i), sinkPort));
         senderHelper.SetAttribute("MaxBytes", UintegerValue(0));
-        senderHelper.Install(g_senderNodes.Get(i)).Start(Seconds(0.2));
+        double startTimeSeconds = 0.2 + config.flows[i].startTime;
+        senderHelper.Install(g_senderNodes.Get(i)).Start(Seconds(startTimeSeconds));
     }
     
     // Setup monitoring and output
@@ -340,7 +342,12 @@ int main(int argc, char* argv[])
     g_outputFile = &outputFileStream;
     WriteOutputHeader(flowLabels);
     
-    Simulator::Schedule(Seconds(0.3), &ConnectCwndTraces, nFlows);
+    // Connect CWND trace for each flow after it starts
+    for (uint32_t i = 0; i < nFlows; ++i) {
+        double traceConnectionTime = 0.2 + config.flows[i].startTime + 0.1;
+        Simulator::Schedule(Seconds(traceConnectionTime), &ConnectSingleCwndTrace, i);
+    }
+    
     Simulator::Schedule(Seconds(0.4), &RecordPeriodicStats, 0.1, flowLabels);
     
     Simulator::Stop(Seconds(config.stopTime));
